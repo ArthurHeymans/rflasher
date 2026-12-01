@@ -52,6 +52,7 @@ extern crate std;
 
 pub mod amd_enable;
 pub mod amd_pci;
+pub mod amd_rom3;
 pub mod amd_sb600spi;
 pub mod amd_spi100;
 pub mod chipset;
@@ -67,12 +68,14 @@ pub mod physmap;
 pub mod programmer;
 
 pub use amd_enable::{
-    AmdSb600Info, AmdSpi100Info, Sb600BoardConfig, Sb600Straps, enable_amd_sb600_with_host,
-    enable_amd_spi100, enable_amd_spi100_with_host,
+    AmdSb600Info, AmdSpi100Discovery, AmdSpi100Info, Sb600BoardConfig, Sb600Straps,
+    discover_amd_spi100_with_host, enable_amd_sb600_with_host, enable_amd_spi100,
+    enable_amd_spi100_with_host,
 };
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub use amd_enable::{enable_amd_sb600, open_amd_sb600};
 pub use amd_pci::{AMD_CHIPSETS, AMD_VID, AmdChipset, AmdChipsetEnable};
+pub use amd_rom3::AmdRom3Flash;
 pub use amd_sb600spi::regs::SB800_ACPI_MMIO_DEFAULT;
 pub use amd_sb600spi::{
     RomProtect, Sb600Generation, Sb600Imc, Sb600SpiConfig, Sb600SpiController, Sb600SpiSpeed,

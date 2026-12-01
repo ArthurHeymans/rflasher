@@ -104,17 +104,23 @@ fn decode_rom_range2(rom_range2: u32) -> (u64, u64, u64) {
     (start, end, len)
 }
 
-/// Enables AMD SPI100 using host-provided PCI config access.
-///
-/// This helper contains the platform-independent BAR and ROM range discovery
-/// logic. Linux userspace and embedded firmware can use the same code with
-/// different [`PciConfigAccess`] implementations.
-pub fn enable_amd_spi100_with_host<H: PciConfigAccess<Error = InternalError>>(
+/// Outcome of discovering an AMD SPI100 controller from LPC PCI config space.
+#[derive(Debug)]
+pub enum AmdSpi100Discovery {
+    /// Normal SPI100 controller with a valid BAR.
+    Spi100(AmdSpi100Info),
+    /// SPI100 BAR reads `0xffff_ffff`, indicating AMD ROM Armor is active.
+    RomArmor,
+}
+
+/// Discovers an AMD SPI100 controller using host-provided PCI config access,
+/// distinguishing ROM Armor (`0xffff_ffff` BAR) from other failures.
+pub fn discover_amd_spi100_with_host<H: PciConfigAccess<Error = InternalError>>(
     host: &H,
     enable: &'static AmdChipsetEnable,
     smbus_bdf: PciAddress,
     revision_id: u8,
-) -> Result<AmdSpi100Info, InternalError> {
+) -> Result<AmdSpi100Discovery, InternalError> {
     if !enable.chipset.uses_spi100() {
         return Err(InternalError::NotSupported(
             "AMD chipset does not use an SPI100 controller",
@@ -137,9 +143,7 @@ pub fn enable_amd_spi100_with_host<H: PciConfigAccess<Error = InternalError>>(
     let spibar = host.read32(lpc_bdf, AMD_SPI_BAR_OFFSET as u16)?;
 
     if spibar == 0xffff_ffff {
-        return Err(InternalError::ChipsetEnable(
-            "SPI100 BAR reads all 0xff, aborting",
-        ));
+        return Ok(AmdSpi100Discovery::RomArmor);
     }
 
     log::debug!(
@@ -193,7 +197,7 @@ pub fn enable_amd_spi100_with_host<H: PciConfigAccess<Error = InternalError>>(
         );
     }
 
-    Ok(AmdSpi100Info {
+    Ok(AmdSpi100Discovery::Spi100(AmdSpi100Info {
         enable,
         domain: smbus_bdf.segment(),
         bus: smbus_bdf.bus(),
@@ -204,7 +208,26 @@ pub fn enable_amd_spi100_with_host<H: PciConfigAccess<Error = InternalError>>(
         memory_addr,
         mapped_len,
         spirom_enabled,
-    })
+    }))
+}
+
+/// Enables AMD SPI100 using host-provided PCI config access.
+///
+/// This helper contains the platform-independent BAR and ROM range discovery
+/// logic. Linux userspace and embedded firmware can use the same code with
+/// different [`PciConfigAccess`] implementations.
+pub fn enable_amd_spi100_with_host<H: PciConfigAccess<Error = InternalError>>(
+    host: &H,
+    enable: &'static AmdChipsetEnable,
+    smbus_bdf: PciAddress,
+    revision_id: u8,
+) -> Result<AmdSpi100Info, InternalError> {
+    match discover_amd_spi100_with_host(host, enable, smbus_bdf, revision_id)? {
+        AmdSpi100Discovery::Spi100(info) => Ok(info),
+        AmdSpi100Discovery::RomArmor => Err(InternalError::ChipsetEnable(
+            "SPI100 BAR reads all 0xff, aborting",
+        )),
+    }
 }
 
 /// Enable AMD SPI100 controller

@@ -7,6 +7,7 @@
 //! Embedded users wrap a controller themselves instead: in `SpiFlashDevice`
 //! for raw SPI or in [`HwseqFlash`]; see the crate README.
 
+use crate::amd_rom3::AmdRom3Flash;
 use crate::amd_sb600spi::Sb600SpiSpeed;
 use crate::error::InternalError;
 use crate::ichspi::SpiMode;
@@ -22,6 +23,9 @@ pub struct InternalOptions {
     /// AMD SB7xx/SP5100: the operator asserts that the IMC is strapped off,
     /// which cannot be read through PCI configuration space.
     pub sb7xx_imc_off: bool,
+    /// AMD SPI100 ROM3 read-only fallback: explicit flash size in MiB
+    /// (power of 2 from 1 through 64) when size probing cannot determine it.
+    pub rom_size_mb: Option<u32>,
 }
 
 impl InternalOptions {
@@ -42,6 +46,7 @@ impl InternalOptions {
     /// - ich_spi_mode=auto|hwseq|swseq
     /// - spispeed=33mhz|22mhz|16.5mhz (AMD SB600 family)
     /// - sb7xx_imc=off (AMD SB7xx/SP5100: assert the IMC is strapped off)
+    /// - rom_size_mb=1|2|4|8|16|32|64 (AMD SPI100 ROM3 read-only fallback)
     pub fn from_options(options: &[(&str, &str)]) -> Result<Self, InternalError> {
         let mut opts = Self::default();
 
@@ -67,9 +72,14 @@ impl InternalOptions {
                     }
                     opts.sb7xx_imc_off = true;
                 }
+                "rom_size_mb" => {
+                    opts.rom_size_mb = Some(
+                        AmdRom3Flash::<crate::physmap::PhysMap>::parse_rom_size_mb(value)?,
+                    );
+                }
                 _ => {
                     return Err(InternalError::NotSupported(
-                        "Unknown internal programmer option (supported: ich_spi_mode=auto|hwseq|swseq, spispeed=<speed>, sb7xx_imc=off)",
+                        "Unknown internal programmer option (supported: ich_spi_mode=auto|hwseq|swseq, spispeed=<speed>, sb7xx_imc=off, rom_size_mb=<size>)",
                     ));
                 }
             }
@@ -88,6 +98,17 @@ impl InternalOptions {
         }
         Ok(())
     }
+
+    /// Refuse ROM3 fallback options for controllers that do not use ROM3.
+    #[cfg_attr(not(all(feature = "std", target_os = "linux")), allow(dead_code))]
+    fn reject_rom3_options(&self) -> Result<(), InternalError> {
+        if self.rom_size_mb.is_some() {
+            return Err(InternalError::NotSupported(
+                "rom_size_mb applies to the AMD SPI100 ROM3 read-only fallback only",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub use crate::hwseq::HwseqFlash;
@@ -96,12 +117,13 @@ pub use linux::{InternalProgrammer, InternalSpi};
 
 #[cfg(all(feature = "std", target_os = "linux"))]
 mod linux {
-    use super::{HwseqFlash, InternalOptions};
-    use crate::amd_enable::{enable_amd_spi100_with_host, open_amd_sb600};
+    use super::{AmdRom3Flash, HwseqFlash, InternalOptions};
+    use crate::amd_enable::{AmdSpi100Discovery, discover_amd_spi100_with_host, open_amd_sb600};
     use crate::controller::Controller;
     use crate::error::InternalError;
     use crate::host::{DefaultPciAccess, LinuxHost, PciAddress};
     use crate::ichspi::{IchSpiController, SpiMode};
+    use crate::physmap::PhysMap;
     use crate::{AnyDetectedChipset, DetectedAmdChipset, DetectedChipset};
 
     use rflasher_core::error::Result as CoreResult;
@@ -118,6 +140,8 @@ mod linux {
         Spi(InternalSpi),
         /// Intel hardware sequencing: the controller runs the flash protocol.
         HardwareSequencing(HwseqFlash<IchSpiController<LinuxHost>>),
+        /// AMD SPI100 ROM3 memory-mapped read-only fallback (ROM Armor active).
+        AmdRom3(AmdRom3Flash<PhysMap>),
     }
 
     impl InternalProgrammer {
@@ -137,6 +161,7 @@ mod linux {
             options: InternalOptions,
         ) -> Result<Self, InternalError> {
             options.reject_sb600_options()?;
+            options.reject_rom3_options()?;
             let controller = IchSpiController::new(chipset, options.mode)?;
             if controller.spi_mode() == SpiMode::HardwareSequencing {
                 HwseqFlash::new(controller).map(Self::HardwareSequencing)
@@ -164,6 +189,7 @@ mod linux {
                 chipset.function,
             );
             if chipset.chipset_type().uses_sb600_spi() {
+                options.reject_rom3_options()?;
                 let controller = open_amd_sb600(
                     chipset.enable,
                     device,
@@ -175,18 +201,36 @@ mod linux {
                 }));
             }
             options.reject_sb600_options()?;
-            let info = enable_amd_spi100_with_host(
+            match discover_amd_spi100_with_host(
                 &DefaultPciAccess,
                 chipset.enable,
                 device,
                 chipset.revision_id,
-            )?;
-            // SAFETY: `info` was just discovered from the current Linux host via
-            // `DefaultPciAccess` and has not been modified.
-            let controller = unsafe { info.create_controller()? };
-            Ok(Self::Spi(InternalSpi {
-                controller: Box::new(controller),
-            }))
+            )? {
+                AmdSpi100Discovery::Spi100(info) => {
+                    options.reject_rom3_options()?;
+                    // SAFETY: `info` was just discovered from the current Linux host via
+                    // `DefaultPciAccess` and has not been modified.
+                    let controller = unsafe { info.create_controller()? };
+                    Ok(Self::Spi(InternalSpi {
+                        controller: Box::new(controller),
+                    }))
+                }
+                AmdSpi100Discovery::RomArmor => {
+                    log::warn!("SPI100 BAR reads all 0xff; assuming AMD ROM Armor is enabled");
+                    if !chipset.chipset_type().supports_rom3_fallback() {
+                        return Err(InternalError::ChipsetEnable(
+                            "SPI100 BAR reads all 0xff (ROM Armor enabled), and ROM3 read-only fallback is not supported on this chipset",
+                        ));
+                    }
+                    let host = LinuxHost::new();
+                    // SAFETY: we matched an AMD SPI100 ROM3-capable chipset whose
+                    // SPI100 BAR reads 0xffff_ffff (ROM Armor active).
+                    let flash =
+                        unsafe { AmdRom3Flash::open_with_host(&host, options.rom_size_mb)? };
+                    Ok(Self::AmdRom3(flash))
+                }
+            }
         }
     }
 
