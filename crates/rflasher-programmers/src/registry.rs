@@ -243,6 +243,11 @@ async fn open_spi_master_params(
                      If your chipset supports it, try internal:ich_spi_mode=swseq."
                         .into(),
                 )),
+                InternalProgrammer::AmdRom3(_) => Err(crate::Error::Unsupported(
+                    "The REPL is only supported for SPI-based programmers. \
+                     AMD ROM Armor is enabled, so only read-only memory-mapped ROM3 access is available."
+                        .into(),
+                )),
             }
         }
 
@@ -763,6 +768,15 @@ async fn open_internal(params: &ProgrammerParams, db: &Probing<'_>) -> crate::Re
                 return Err(crate::Error::InvalidOptions("--chip and --force apply to SPI probing, not opaque hardware sequencing; use ich_spi_mode=swseq or remove them".into()));
             }
             log::info!("Using opaque mode (hwseq - no chip probing available)");
+            Ok(FlashHandle::without_chip_info(ErasedFlashDevice::new(
+                flash,
+            )))
+        }
+        InternalProgrammer::AmdRom3(flash) => {
+            if db.options.chip.is_some() || db.options.force {
+                return Err(crate::Error::InvalidOptions("--chip and --force apply to SPI probing, not AMD ROM3 read-only fallback; remove them".into()));
+            }
+            log::info!("Using opaque read-only mode (AMD SPI100 ROM3 fallback)");
             Ok(FlashHandle::without_chip_info(ErasedFlashDevice::new(
                 flash,
             )))

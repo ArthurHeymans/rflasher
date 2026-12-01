@@ -42,6 +42,16 @@ impl AmdChipset {
         )
     }
 
+    /// Returns true if this chipset supports the ROM3 read-only fallback when
+    /// AMD ROM Armor hides the SPI100 BAR (Raven Ridge / Matisse / Starship and
+    /// newer FCHs).
+    pub fn supports_rom3_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::RavenRidgeMatisseStarship | Self::MendoncinoRembrandt
+        )
+    }
+
     /// Returns true if this chipset uses the SB600-family SPI controller
     /// (flashprog `sb600spi.c`)
     pub fn uses_sb600_spi(self) -> bool {
