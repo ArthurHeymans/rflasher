@@ -184,6 +184,12 @@ pub enum IchChipset {
     LunarLake,
     /// Arrow Lake
     ArrowLake,
+    /// Panther Lake
+    PantherLake,
+    /// Wildcat Lake
+    WildcatLake,
+    /// Nova Lake
+    NovaLake,
 }
 
 impl IchChipset {
@@ -294,6 +300,9 @@ impl fmt::Display for IchChipset {
             Self::MeteorLake => write!(f, "Meteor Lake"),
             Self::LunarLake => write!(f, "Lunar Lake"),
             Self::ArrowLake => write!(f, "Arrow Lake"),
+            Self::PantherLake => write!(f, "Panther Lake"),
+            Self::WildcatLake => write!(f, "Wildcat Lake"),
+            Self::NovaLake => write!(f, "Nova Lake"),
         }
     }
 }
