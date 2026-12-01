@@ -2077,6 +2077,16 @@ pub static INTEL_CHIPSETS: &[ChipsetEnable] = &[
         "Meteor Lake SPI",
         IchChipset::MeteorLake,
     ),
+    // Arrow Lake-H (uses Meteor Lake-compatible SPI controller)
+    ChipsetEnable::new(
+        INTEL_VID,
+        0x7723,
+        B_S,
+        TestStatus::Untested,
+        "Intel",
+        "Arrow Lake-H SPI",
+        IchChipset::MeteorLake,
+    ),
     // Lunar Lake
     ChipsetEnable::new(
         INTEL_VID,
@@ -2096,6 +2106,45 @@ pub static INTEL_CHIPSETS: &[ChipsetEnable] = &[
         "Intel",
         "Arrow Lake SPI",
         IchChipset::ArrowLake,
+    ),
+    // Panther Lake
+    ChipsetEnable::new(
+        INTEL_VID,
+        0xe323,
+        B_S,
+        TestStatus::Untested,
+        "Intel",
+        "Panther Lake-U/H 12Xe SPI",
+        IchChipset::PantherLake,
+    ),
+    ChipsetEnable::new(
+        INTEL_VID,
+        0xe423,
+        B_S,
+        TestStatus::Untested,
+        "Intel",
+        "Panther Lake-H 4Xe SPI",
+        IchChipset::PantherLake,
+    ),
+    // Wildcat Lake
+    ChipsetEnable::new(
+        INTEL_VID,
+        0x4d23,
+        B_S,
+        TestStatus::Untested,
+        "Intel",
+        "Wildcat Lake SPI",
+        IchChipset::WildcatLake,
+    ),
+    // Nova Lake
+    ChipsetEnable::new(
+        INTEL_VID,
+        0xd323,
+        B_S,
+        TestStatus::Untested,
+        "Intel",
+        "Nova Lake SPI",
+        IchChipset::NovaLake,
     ),
 ];
 
