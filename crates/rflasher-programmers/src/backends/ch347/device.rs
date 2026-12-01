@@ -13,6 +13,7 @@ use nusb::transfer::{Buffer, Bulk, In, Out};
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
 use rflasher_core::programmer::{SpiFeatures, SpiMaster};
 use rflasher_core::spi::SpiCommand;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::error::{Ch347Error, Result};
 use super::protocol::*;
@@ -98,6 +99,22 @@ fn check_out_length(expected: usize, actual: usize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn validate_config_response(packet: &[u8]) -> Result<()> {
+    match SpiSetCfgAck::read_from_prefix(packet) {
+        Ok((ack, _)) if ack.cmd == CH347_CMD_SPI_SET_CFG && ack.status == 0 => Ok(()),
+        Ok((ack, _)) => Err(Ch347Error::InvalidResponse(format!(
+            "CH347 SPI config failed (response: {} bytes, cmd=0x{:02x}, status=0x{:02x})",
+            packet.len(),
+            ack.cmd,
+            ack.status,
+        ))),
+        Err(_) => Err(Ch347Error::InvalidResponse(format!(
+            "CH347 SPI config failed (short response: {} bytes)",
+            packet.len(),
+        ))),
+    }
 }
 
 fn parse_spi_read_packet(packet: &[u8], remaining: usize) -> Result<&[u8]> {
@@ -313,14 +330,17 @@ impl Ch347 {
 
     /// Configure the CH347 for SPI mode
     async fn configure(&mut self) -> Result<()> {
-        let config_buf = self.config.build_config_buffer();
+        let config_packet = self.config.build_config_packet();
 
         // Send configuration
-        self.usb_write(&config_buf).await?;
+        self.usb_write(config_packet.as_bytes()).await?;
 
-        // Read response (the device echoes back the config)
-        let mut response = vec![0u8; 29];
-        self.usb_read(&mut response).await?;
+        // Read response into a full-packet-sized buffer to drain any extra bytes
+        // from firmware variants that echo back the full config. The expected ACK
+        // starts with [cmd, len_lo, len_hi, status] where status 0 = ok.
+        let mut response = [0u8; core::mem::size_of::<SpiSetCfgPacket>()];
+        let received = self.usb_read(&mut response).await?;
+        validate_config_response(&response[..received])?;
 
         log::info!(
             "CH347 configured: speed={}kHz, mode={}, cs={}",
@@ -700,5 +720,27 @@ mod tests {
             parse_spi_read_packet(&[CH347_CMD_SPI_IN, 2, 0, 4, 5], 1).unwrap(),
             &[4]
         );
+    }
+
+    #[test]
+    fn config_response_validates_cmd_echo_and_status() {
+        assert!(validate_config_response(&[CH347_CMD_SPI_SET_CFG, 1, 0, 0]).is_ok());
+
+        let mut full_echo = [0u8; 29];
+        full_echo[0] = CH347_CMD_SPI_SET_CFG;
+        full_echo[1] = 26;
+        assert!(validate_config_response(&full_echo).is_ok());
+
+        for bad in [
+            &[][..],
+            &[CH347_CMD_SPI_SET_CFG, 1, 0],
+            &[CH347_CMD_SPI_IN, 1, 0, 0],
+            &[CH347_CMD_SPI_SET_CFG, 1, 0, 1],
+        ] {
+            assert!(matches!(
+                validate_config_response(bad),
+                Err(Ch347Error::InvalidResponse(_))
+            ));
+        }
     }
 }

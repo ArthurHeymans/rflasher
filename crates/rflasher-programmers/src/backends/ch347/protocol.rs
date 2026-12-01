@@ -7,6 +7,9 @@
 // and potential future use
 #![allow(dead_code)]
 
+use zerocopy::byteorder::little_endian::U16 as U16Le;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
 // USB device identifiers
 /// CH347T USB VID
 pub const CH347_USB_VENDOR: u16 = 0x1A86;
@@ -198,6 +201,62 @@ pub struct SpiConfig {
     pub lsb_first: bool,
 }
 
+/// Wire packet for `CH347_CMD_SPI_SET_CFG` (`0xC0`, 29 bytes).
+///
+/// The 26-byte payload maps to WCH's `StreamHwCfgS` struct, which embeds
+/// `SPI_InitTypeDef` (u16 LE fields corresponding to the CH32V `SPI_CTLR1`
+/// register that firmware ORs together).
+#[derive(Debug, Clone, Copy, IntoBytes, Immutable, Unaligned)]
+#[repr(C)]
+pub struct SpiSetCfgPacket {
+    /// Command byte (`CH347_CMD_SPI_SET_CFG` = `0xC0`).
+    pub cmd: u8,
+    /// Payload length in bytes (`26`).
+    pub payload_len: U16Le,
+    /// `SPI_Direction` (`0x0000` = 2-line full-duplex).
+    pub spi_direction: U16Le,
+    /// `SPI_Mode` (`0x0104` = master).
+    pub spi_mode: U16Le,
+    /// `SPI_DataSize` (`0x0000` = 8-bit frame).
+    pub spi_data_size: U16Le,
+    /// `SPI_CPOL` (`0x0000` = idle low, `0x0002` = idle high).
+    pub spi_cpol: U16Le,
+    /// `SPI_CPHA` (`0x0000` = leading edge, `0x0001` = trailing edge).
+    pub spi_cpha: U16Le,
+    /// `SPI_NSS` (`0x0200` = software CS management).
+    pub spi_nss: U16Le,
+    /// `SPI_BaudRatePrescaler` (`(divisor & 7) << 3`, `0`=60M..`7`=468.75k).
+    pub spi_baud_rate_prescaler: U16Le,
+    /// `SPI_FirstBit` (`0x0000` = MSB first, `0x0080` = LSB first).
+    pub spi_first_bit: U16Le,
+    /// `SPI_CRCPolynomial` (default `0x0007`).
+    pub spi_crc_polynomial: U16Le,
+    /// `SpiWriteReadInterval` in microseconds.
+    pub write_read_interval_us: U16Le,
+    /// `SpiOutDefaultData`: default MOSI byte during reads.
+    pub out_default_data: u8,
+    /// `OtherCfg`: bit 7 = CS2 polarity, bit 6 = CS1 polarity (`0` = active low).
+    pub other_cfg: u8,
+    /// Reserved bytes.
+    pub reserved: [u8; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<SpiSetCfgPacket>() == 29);
+
+/// Leading 4-byte acknowledgment header returned for `CH347_CMD_SPI_SET_CFG`.
+#[derive(Debug, Clone, Copy, FromBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+pub struct SpiSetCfgAck {
+    /// Echoed command byte (`CH347_CMD_SPI_SET_CFG` = `0xC0`).
+    pub cmd: u8,
+    /// Payload length in bytes.
+    pub payload_len: U16Le,
+    /// Status byte (`0` = success).
+    pub status: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<SpiSetCfgAck>() == 4);
+
 impl SpiConfig {
     /// Create a new SPI configuration with default values
     pub fn new() -> Self {
@@ -228,41 +287,25 @@ impl SpiConfig {
         self
     }
 
-    /// Build the 29-byte configuration buffer for CH347_CMD_SPI_SET_CFG
-    pub fn build_config_buffer(&self) -> [u8; 29] {
-        let mut buf = [0u8; 29];
-
-        buf[0] = CH347_CMD_SPI_SET_CFG;
-        // Payload length (26 bytes = 29 - 3 header bytes)
-        buf[1] = 26;
-        buf[2] = 0;
-
-        // Mystery bytes - vendor driver sets these unconditionally
-        buf[5] = 4;
-        buf[6] = 1;
-
-        // Clock polarity: bit 1 at offset 9
-        buf[9] = self.mode.cpol() << 1;
-
-        // Clock phase: bit 0 at offset 11
-        buf[11] = self.mode.cpha();
-
-        // Another mystery byte
-        buf[14] = 2;
-
-        // Clock divisor: bits 5:3 at offset 15
-        buf[15] = (self.speed.divisor() & 0x7) << 3;
-
-        // Bit order: bit 7 at offset 17, 0 = MSB first
-        buf[17] = if self.lsb_first { 0x80 } else { 0x00 };
-
-        // Yet another mystery byte
-        buf[19] = 7;
-
-        // CS polarity: bit 7 = CS2, bit 6 = CS1. 0 = active low
-        buf[24] = 0;
-
-        buf
+    /// Build the `CH347_CMD_SPI_SET_CFG` (`0xC0`) wire packet.
+    pub fn build_config_packet(&self) -> SpiSetCfgPacket {
+        SpiSetCfgPacket {
+            cmd: CH347_CMD_SPI_SET_CFG,
+            payload_len: U16Le::new((core::mem::size_of::<SpiSetCfgPacket>() - 3) as u16),
+            spi_direction: U16Le::new(0x0000),
+            spi_mode: U16Le::new(0x0104),
+            spi_data_size: U16Le::new(0x0000),
+            spi_cpol: U16Le::new(u16::from(self.mode.cpol()) << 1),
+            spi_cpha: U16Le::new(u16::from(self.mode.cpha())),
+            spi_nss: U16Le::new(0x0200),
+            spi_baud_rate_prescaler: U16Le::new(u16::from((self.speed.divisor() & 0x7) << 3)),
+            spi_first_bit: U16Le::new(if self.lsb_first { 0x0080 } else { 0x0000 }),
+            spi_crc_polynomial: U16Le::new(0x0007),
+            write_read_interval_us: U16Le::new(0x0000),
+            out_default_data: 0x00,
+            other_cfg: 0x00,
+            reserved: [0; 4],
+        }
     }
 }
 
