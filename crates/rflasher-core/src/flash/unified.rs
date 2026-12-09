@@ -12,15 +12,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::policy::{
-    MutationPolicy, check_erase_access, check_erase_plan_access, preflight, region_layout,
+    EraseAuthorized, MutationPolicy, Preflighted, check_erase_access, preflight, region_layout,
     validate_neighbors,
 };
 use crate::chip::WriteGranularity;
 use crate::error::{EraseFailure, Error, Result};
 use crate::flash::device::{EraseOutcome, FlashDevice};
-use crate::flash::operations::{
-    OptimalEraseOp, coalesce_write_ranges, plan_optimal_erase, plan_optimal_erase_region,
-};
+use crate::flash::operations::{OptimalEraseOp, coalesce_write_ranges, plan_optimal_erase};
 use crate::layout::{Layout, Region};
 use crate::programmer::FlashAccess;
 
@@ -54,13 +52,13 @@ pub async fn smart_write_with_policy<D: FlashDevice + ?Sized, P: WriteProgress>(
         return Err(Error::BufferTooSmall);
     }
     let layout = region_layout(0, device.size())?;
-    let snapshot = preflight(device, &layout, policy).await?;
+    let auth = preflight(device, &layout, policy).await?;
     progress.reading(data.len());
-    let plan = prepare_smart_region(device, 0, data, snapshot.as_deref(), |n| {
+    let plan = prepare_smart_region(device, 0, data, &auth, |n| {
         progress.read_progress(n);
     })
     .await?;
-    let stats = execute_prepared_region(device, &plan, data, progress).await?;
+    let stats = execute_prepared_region(device, &plan, data, progress, &auth).await?;
     progress.complete(&stats);
     Ok(stats)
 }
@@ -79,13 +77,13 @@ pub async fn smart_write_region_with_policy<D: FlashDevice + ?Sized, P: WritePro
         return Ok(stats);
     }
     let len = u32::try_from(data.len()).map_err(|_| Error::AddressOutOfBounds)?;
-    let snapshot = preflight(device, &region_layout(addr, len)?, policy).await?;
+    let auth = preflight(device, &region_layout(addr, len)?, policy).await?;
     progress.reading(data.len());
-    let plan = prepare_smart_region(device, addr, data, snapshot.as_deref(), |n| {
+    let plan = prepare_smart_region(device, addr, data, &auth, |n| {
         progress.read_progress(n);
     })
     .await?;
-    let stats = execute_prepared_region(device, &plan, data, progress).await?;
+    let stats = execute_prepared_region(device, &plan, data, progress, &auth).await?;
     progress.complete(&stats);
     Ok(stats)
 }
@@ -101,7 +99,7 @@ pub async fn smart_write_by_layout_with_policy<D: FlashDevice + ?Sized, P: Write
     if image.len() < device.size() as usize {
         return Err(Error::BufferTooSmall);
     }
-    let snapshot = preflight(device, layout, policy).await?;
+    let auth = preflight(device, layout, policy).await?;
 
     let included: Vec<_> = layout.included_regions().collect();
     if included.is_empty() {
@@ -118,13 +116,9 @@ pub async fn smart_write_by_layout_with_policy<D: FlashDevice + ?Sized, P: Write
     for region in &included {
         let region_data = &image[region.start as usize..=region.end as usize];
         let read_offset = overall_bytes_read;
-        let plan = prepare_smart_region(
-            device,
-            region.start,
-            region_data,
-            snapshot.as_deref(),
-            |n| progress.read_progress(read_offset + n),
-        )
+        let plan = prepare_smart_region(device, region.start, region_data, &auth, |n| {
+            progress.read_progress(read_offset + n)
+        })
         .await?;
         overall_bytes_read += region_data.len();
         plans.push((plan, region_data));
@@ -132,7 +126,7 @@ pub async fn smart_write_by_layout_with_policy<D: FlashDevice + ?Sized, P: Write
 
     let mut combined_stats = WriteStats::default();
     for (plan, region_data) in &plans {
-        let stats = execute_prepared_region(device, plan, region_data, progress).await?;
+        let stats = execute_prepared_region(device, plan, region_data, progress, &auth).await?;
         combined_stats.bytes_changed += stats.bytes_changed;
         combined_stats.erases_performed += stats.erases_performed;
         combined_stats.bytes_erased += stats.bytes_erased;
@@ -151,9 +145,10 @@ pub async fn erase_by_layout_with_policy<D: FlashDevice + ?Sized>(
     layout: &Layout,
     policy: &mut MutationPolicy<'_>,
 ) -> Result<()> {
-    let _ = preflight(device, layout, policy).await?;
-    check_erase_plan_access(device, layout)?;
-    erase_by_layout_prepared(device, layout).await
+    let auth = preflight(device, layout, policy)
+        .await?
+        .authorize_erases(device)?;
+    erase_authorized(device, &auth).await
 }
 
 /// Erase a region with explicit policy and verified neighbor restoration.
@@ -166,9 +161,10 @@ pub async fn erase_region_with_policy<D: FlashDevice + ?Sized>(
     let mut requested = region.clone();
     requested.included = true;
     layout.add_region(requested);
-    let _ = preflight(device, &layout, policy).await?;
-    check_erase_plan_access(device, &layout)?;
-    erase_region_prepared(device, region).await
+    let auth = preflight(device, &layout, policy)
+        .await?
+        .authorize_erases(device)?;
+    erase_authorized(device, &auth).await
 }
 
 /// Write a region with safe defaults (no dangerous-region authorization).
@@ -299,7 +295,7 @@ async fn prepare_smart_region<D: FlashDevice + ?Sized, F: FnMut(usize)>(
     device: &mut D,
     addr: u32,
     data: &[u8],
-    snapshot: Option<&[u8]>,
+    preflight: &Preflighted,
     mut on_read_progress: F,
 ) -> Result<PreparedSmartRegion> {
     if data.is_empty() {
@@ -320,25 +316,26 @@ async fn prepare_smart_region<D: FlashDevice + ?Sized, F: FnMut(usize)>(
 
     let start = addr as usize;
     let end = start + data.len();
-    let mut current = if let Some(slice) = snapshot.and_then(|full| full.get(start..end)) {
-        on_read_progress(data.len());
-        slice.to_vec()
-    } else {
-        let mut buf = vec![0u8; data.len()];
-        let mut bytes_read = 0;
-        while bytes_read < data.len() {
-            let chunk_size = core::cmp::min(READ_CHUNK_SIZE, data.len() - bytes_read);
-            device
-                .read(
-                    addr + bytes_read as u32,
-                    &mut buf[bytes_read..bytes_read + chunk_size],
-                )
-                .await?;
-            bytes_read += chunk_size;
-            on_read_progress(bytes_read);
-        }
-        buf
-    };
+    let mut current =
+        if let Some(slice) = preflight.snapshot().and_then(|full| full.get(start..end)) {
+            on_read_progress(data.len());
+            slice.to_vec()
+        } else {
+            let mut buf = vec![0u8; data.len()];
+            let mut bytes_read = 0;
+            while bytes_read < data.len() {
+                let chunk_size = core::cmp::min(READ_CHUNK_SIZE, data.len() - bytes_read);
+                device
+                    .read(
+                        addr + bytes_read as u32,
+                        &mut buf[bytes_read..bytes_read + chunk_size],
+                    )
+                    .await?;
+                bytes_read += chunk_size;
+                on_read_progress(bytes_read);
+            }
+            buf
+        };
 
     if !need_write(&current, data) {
         return Ok(PreparedSmartRegion {
@@ -404,12 +401,13 @@ async fn prepare_smart_region<D: FlashDevice + ?Sized, F: FnMut(usize)>(
     })
 }
 
-/// Execute a previously prepared and validated region plan.
+/// Execute a previously prepared and preflighted region plan.
 async fn execute_prepared_region<D: FlashDevice + ?Sized, P: WriteProgress>(
     device: &mut D,
     plan: &PreparedSmartRegion,
     data: &[u8],
     progress: &mut P,
+    _preflight: &Preflighted,
 ) -> Result<WriteStats> {
     let mut stats = WriteStats {
         bytes_changed: plan.bytes_changed,
@@ -486,50 +484,16 @@ pub async fn read_by_layout<D: FlashDevice + ?Sized>(
     Ok(())
 }
 
-/// Erase all included regions in a layout
-async fn erase_by_layout_prepared<D: FlashDevice + ?Sized>(
+/// Execute a preflighted, access-checked set of erase plans.
+async fn erase_authorized<D: FlashDevice + ?Sized>(
     device: &mut D,
-    layout: &Layout,
+    auth: &EraseAuthorized,
 ) -> Result<()> {
-    let flash_size = device.size();
-
-    layout.validate(flash_size)?;
-
-    // Reject protected regions before erasing any included region.
-    if layout.included_regions().any(|region| region.readonly) {
-        return Err(Error::RegionProtected);
+    for (region, erase_ops) in auth.plans() {
+        for op in erase_ops {
+            erase_preserving(device, op, region.start, region.end + 1).await?;
+        }
     }
-
-    for region in layout.included_regions() {
-        erase_region_prepared(device, region).await?;
-    }
-
-    Ok(())
-}
-
-/// Erase a single region
-///
-/// This uses the optimal erase algorithm to minimize the number of erase operations.
-/// It handles region boundaries that don't align with erase block boundaries
-/// by preserving data outside the region.
-async fn erase_region_prepared<D: FlashDevice + ?Sized>(
-    device: &mut D,
-    region: &Region,
-) -> Result<()> {
-    if !device.is_valid_range(region.start, region.size() as usize) {
-        return Err(Error::AddressOutOfBounds);
-    }
-
-    let flash_size = device.size();
-    let erase_blocks = super::policy::usable_erasers(device);
-
-    // Plan optimal erase operations for this region
-    let erase_ops = plan_optimal_erase_region(&erase_blocks, flash_size, region.start, region.end)?;
-
-    for op in &erase_ops {
-        erase_preserving(device, op, region.start, region.end + 1).await?;
-    }
-
     Ok(())
 }
 
@@ -830,6 +794,7 @@ pub async fn verify_by_layout_with_progress<D: FlashDevice + ?Sized, F: FnMut(us
 mod tests {
     use super::*;
     use crate::chip::{EraseBlock, WriteGranularity};
+    use crate::flash::operations::plan_optimal_erase_region;
     use futures_lite::future::block_on;
 
     struct FakeFlash {

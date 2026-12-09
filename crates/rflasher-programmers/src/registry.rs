@@ -43,29 +43,32 @@ fn log_sfdp_mismatches(mismatches: &[SfdpMismatch], chip_name: &str) {
 
 /// Log info about chip detection source
 fn log_probe_result(result: &ProbeResult) {
-    if result.from_database {
-        log::info!(
-            "Found: {} {} ({} bytes) [from database]",
-            result.chip.vendor,
-            result.chip.name,
-            result.chip.total_size
-        );
-        if result.sfdp.is_some() {
-            log::debug!("SFDP data also available for verification");
+    match &result.source {
+        rflasher_core::flash::ProbeSource::Database { sfdp } => {
+            log::info!(
+                "Found: {} {} ({} bytes) [from database]",
+                result.chip.vendor,
+                result.chip.name,
+                result.chip.total_size
+            );
+            if sfdp.is_some() {
+                log::debug!("SFDP data also available for verification");
+            }
         }
-    } else {
-        log::info!(
-            "Found: JEDEC {:02X}:{:04X} ({} bytes) [from SFDP - not in database]",
-            result.jedec_manufacturer,
-            result.jedec_device,
-            result.chip.total_size
-        );
-        log::warn!(
-            "Chip not in database, using SFDP parameters. Consider adding to chip database."
-        );
+        rflasher_core::flash::ProbeSource::SfdpOnly(_) => {
+            log::info!(
+                "Found: JEDEC {:02X}:{:04X} ({} bytes) [from SFDP - not in database]",
+                result.jedec_manufacturer,
+                result.jedec_device,
+                result.chip.total_size
+            );
+            log::warn!(
+                "Chip not in database, using SFDP parameters. Consider adding to chip database."
+            );
+        }
     }
 
-    log_sfdp_mismatches(&result.mismatches, &result.chip.name);
+    log_sfdp_mismatches(result.mismatches(), &result.chip.name);
 }
 
 /// User choices for the programmer device and the probed chip definition

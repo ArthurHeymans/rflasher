@@ -17,6 +17,53 @@ use crate::protocol;
 #[cfg(feature = "std")]
 use super::spi_ops::check_spi_eraser;
 
+/// SFDP data cross-checked against a chip database entry.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone)]
+pub struct SfdpCrossCheck {
+    /// SFDP information read from the chip.
+    pub info: crate::sfdp::SfdpInfo,
+    /// Discrepancies between the SFDP tables and the database entry.
+    pub mismatches: Vec<crate::sfdp::SfdpMismatch>,
+}
+
+/// How the chip metadata in a [`ProbeResult`] was obtained.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone)]
+pub enum ProbeSource {
+    /// Matched in the chip database, optionally cross-checked against SFDP.
+    Database {
+        /// SFDP tables and any discrepancies with the database entry.
+        sfdp: Option<SfdpCrossCheck>,
+    },
+    /// Not in the chip database; synthesized directly from SFDP tables.
+    SfdpOnly(crate::sfdp::SfdpInfo),
+}
+
+#[cfg(feature = "std")]
+impl ProbeSource {
+    /// Whether the chip was matched in the database.
+    pub fn is_from_database(&self) -> bool {
+        matches!(self, Self::Database { .. })
+    }
+
+    /// SFDP information read from the chip, if available.
+    pub fn sfdp(&self) -> Option<&crate::sfdp::SfdpInfo> {
+        match self {
+            Self::Database { sfdp } => sfdp.as_ref().map(|c| &c.info),
+            Self::SfdpOnly(info) => Some(info),
+        }
+    }
+
+    /// Discrepancies between SFDP and the database entry (always empty for SFDP-only).
+    pub fn mismatches(&self) -> &[crate::sfdp::SfdpMismatch] {
+        match self {
+            Self::Database { sfdp: Some(check) } => &check.mismatches,
+            Self::Database { sfdp: None } | Self::SfdpOnly(_) => &[],
+        }
+    }
+}
+
 /// Result of a comprehensive chip probe
 ///
 /// This structure contains all information gathered during probing,
@@ -30,26 +77,37 @@ pub struct ProbeResult {
     pub jedec_device: u16,
     /// The chip to use for operations
     pub chip: crate::chip::FlashChip,
-    /// Whether the chip was found in the database
-    pub from_database: bool,
-    /// SFDP information (if available)
-    pub sfdp: Option<crate::sfdp::SfdpInfo>,
-    /// Mismatches between SFDP and database (if both available)
-    pub mismatches: Vec<crate::sfdp::SfdpMismatch>,
+    /// Provenance of the chip metadata (database vs SFDP-only) and any SFDP check.
+    pub source: ProbeSource,
 }
 
 #[cfg(feature = "std")]
 impl ProbeResult {
+    /// Whether the chip was found in the database.
+    pub fn is_from_database(&self) -> bool {
+        self.source.is_from_database()
+    }
+
+    /// SFDP information read from the chip, if available.
+    pub fn sfdp(&self) -> Option<&crate::sfdp::SfdpInfo> {
+        self.source.sfdp()
+    }
+
+    /// Discrepancies between SFDP and the database entry.
+    pub fn mismatches(&self) -> &[crate::sfdp::SfdpMismatch] {
+        self.source.mismatches()
+    }
+
     /// Check if there are any mismatches between SFDP and database
     pub fn has_mismatches(&self) -> bool {
-        !self.mismatches.is_empty()
+        !self.mismatches().is_empty()
     }
 
     /// Check if there are critical mismatches (see [`SfdpMismatch::is_critical`])
     ///
     /// [`SfdpMismatch::is_critical`]: crate::sfdp::SfdpMismatch::is_critical
     pub fn has_critical_mismatches(&self) -> bool {
-        self.mismatches
+        self.mismatches()
             .iter()
             .any(crate::sfdp::SfdpMismatch::is_critical)
     }
@@ -507,15 +565,23 @@ where
     }
 
     // Determine the chip to use and collect mismatches
-    let (chip, from_database, mismatches) = match (&db_chip, &sfdp) {
+    let (chip, source) = match (db_chip, sfdp) {
         (Some(db), Some(sfdp_info)) => {
-            let mismatches = crate::sfdp::compare_with_chip(sfdp_info, db);
-            ((*db).clone(), true, mismatches)
+            let mismatches = crate::sfdp::compare_with_chip(&sfdp_info, &db);
+            (
+                db,
+                ProbeSource::Database {
+                    sfdp: Some(SfdpCrossCheck {
+                        info: sfdp_info,
+                        mismatches,
+                    }),
+                },
+            )
         }
-        (Some(db), None) => ((*db).clone(), true, Vec::new()),
+        (Some(db), None) => (db, ProbeSource::Database { sfdp: None }),
         (None, Some(sfdp_info)) => {
-            let chip = crate::sfdp::to_flash_chip(sfdp_info, jedec_manufacturer, jedec_device);
-            (chip, false, Vec::new())
+            let chip = crate::sfdp::to_flash_chip(&sfdp_info, jedec_manufacturer, jedec_device);
+            (chip, ProbeSource::SfdpOnly(sfdp_info))
         }
         (None, None) => return Err(Error::ChipNotFound),
     };
@@ -524,13 +590,11 @@ where
         jedec_manufacturer,
         jedec_device,
         chip,
-        from_database,
-        sfdp,
-        mismatches,
+        source,
     };
 
     if result.has_critical_mismatches() && !options.force {
-        for mismatch in result.mismatches.iter().filter(|m| m.is_critical()) {
+        for mismatch in result.mismatches().iter().filter(|m| m.is_critical()) {
             log::error!("{}: {}", result.chip.name(), mismatch);
         }
         log::error!(
@@ -540,7 +604,7 @@ where
         return Err(Error::ChipMismatch);
     }
 
-    if let Some(info) = &result.sfdp {
+    if let Some(info) = result.source.sfdp() {
         // BFPT can disprove an addressed erase opcode but does not advertise
         // addressless chip erase. Never execute a disputed database eraser.
         result.chip.erase_blocks.to_mut().retain(|block| {

@@ -1146,7 +1146,7 @@ mod tests {
                         return Err(e);
                     }
                     // SFDP read: address is in cmd.address, dummy cycles expected
-                    if let Some(addr) = cmd.address {
+                    if let Some(addr) = cmd.address_value() {
                         let addr = addr as usize;
                         let len = cmd.read_buf.len();
                         if addr < self.sfdp_data.len() {
@@ -1165,8 +1165,7 @@ mod tests {
                 }
                 opcodes::RES => {
                     self.res_calls += 1;
-                    assert_eq!(cmd.address, Some(0));
-                    assert_eq!(cmd.address_width.bytes(), 3);
+                    assert_eq!(cmd.address, crate::spi::SpiAddress::ThreeByte(0));
                     assert_eq!(cmd.dummy_cycles, 0);
                     assert_eq!(cmd.read_buf.len(), 2);
                     if let Some(e) = self.res_error {
@@ -1247,8 +1246,8 @@ mod tests {
             let result =
                 futures_lite::future::block_on(crate::flash::probe_detailed(&mut flash, &db))
                     .unwrap();
-            assert!(!result.from_database);
-            assert!(result.sfdp.is_some());
+            assert!(!result.is_from_database());
+            assert!(result.sfdp().is_some());
             assert_eq!(flash.res_calls, 0);
 
             let mut flash = MockSfdpFlash::without_sfdp();
@@ -1308,8 +1307,8 @@ mod tests {
         let db = rflasher_chips::ChipDatabase::new();
         let result =
             futures_lite::future::block_on(crate::flash::probe_detailed(&mut flash, &db)).unwrap();
-        assert!(!result.from_database);
-        assert!(result.sfdp.is_some());
+        assert!(!result.is_from_database());
+        assert!(result.sfdp().is_some());
         assert_eq!(
             (result.jedec_manufacturer, result.jedec_device),
             (0x7f, 0x5512)
@@ -1360,7 +1359,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(result.mismatches.iter().any(|m| matches!(m, SfdpMismatch::EraseBlockOpcode { size: s, db_opcode, .. } if *s == size && *db_opcode == wrong)));
+            assert!(result.mismatches().iter().any(|m| matches!(m, SfdpMismatch::EraseBlockOpcode { size: s, db_opcode, .. } if *s == size && *db_opcode == wrong)));
             assert!(result.chip.erase_blocks.iter().all(|b| b.opcode != wrong));
             assert!(!result.chip.erase_blocks.is_empty());
         }
@@ -1564,7 +1563,7 @@ mod tests {
         let db = CollidingDb(vec![wrong, right]);
         let result = probe_db(MockSfdpFlash::new(), &db, &ProbeOptions::default()).unwrap();
         assert_eq!(result.chip.name, "right");
-        assert!(result.from_database);
+        assert!(result.is_from_database());
     }
 
     #[test]

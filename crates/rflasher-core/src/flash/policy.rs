@@ -38,15 +38,59 @@ pub(super) fn usable_erasers<D: FlashDevice + ?Sized>(device: &D) -> alloc::vec:
         .collect()
 }
 
+/// Proof that mutation policy, layout bounds, on-chip IFD checks, erase
+/// footprints, and any requested recovery snapshot all succeeded.
+///
+/// Only constructible by [`preflight`], so destructive execution paths can
+/// require it at compile time.
+pub(super) struct Preflighted {
+    snapshot: Option<alloc::vec::Vec<u8>>,
+    erase_plans: alloc::vec::Vec<(Region, alloc::vec::Vec<OptimalEraseOp>)>,
+}
+
+impl Preflighted {
+    pub(super) fn snapshot(&self) -> Option<&[u8]> {
+        self.snapshot.as_deref()
+    }
+
+    /// Check device read/modify access for every preflighted erase operation
+    /// before issuing the first erase.
+    pub(super) fn authorize_erases<D: FlashDevice + ?Sized>(
+        self,
+        device: &D,
+    ) -> Result<EraseAuthorized> {
+        for (_, ops) in &self.erase_plans {
+            for op in ops {
+                check_erase_access(device, op)?;
+            }
+        }
+        Ok(EraseAuthorized {
+            plans: self.erase_plans,
+        })
+    }
+}
+
+/// Proof that both mutation policy preflight and device access checks passed
+/// for a concrete set of erase plans.
+pub(super) struct EraseAuthorized {
+    plans: alloc::vec::Vec<(Region, alloc::vec::Vec<OptimalEraseOp>)>,
+}
+
+impl EraseAuthorized {
+    pub(super) fn plans(&self) -> &[(Region, alloc::vec::Vec<OptimalEraseOp>)] {
+        &self.plans
+    }
+}
+
 /// Validate every included region and erase footprint before any mutation.
 ///
-/// When `policy.recovery` is set, persists a full-device snapshot and returns
-/// it so callers can reuse it without re-reading the flash.
+/// When `policy.recovery` is set, persists a full-device snapshot and embeds
+/// it in [`Preflighted`] so callers can reuse it without re-reading the flash.
 pub(super) async fn preflight<D: FlashDevice + ?Sized>(
     device: &mut D,
     layout: &Layout,
     policy: &mut MutationPolicy<'_>,
-) -> Result<Option<alloc::vec::Vec<u8>>> {
+) -> Result<Preflighted> {
     layout.validate(device.size())?;
     let regions: alloc::vec::Vec<_> = layout.included_regions().collect();
     if let Some(r) = layout.regions_overlapping_included().find(|r| r.readonly) {
@@ -110,16 +154,13 @@ pub(super) async fn preflight<D: FlashDevice + ?Sized>(
         }
     }
 
+    let erasers = usable_erasers(device);
+    let mut erase_plans = alloc::vec::Vec::with_capacity(regions.len());
     for region in regions {
-        let plan = plan_optimal_erase_region(
-            &usable_erasers(device),
-            device.size(),
-            region.start,
-            region.end,
-        )?;
-        for op in plan {
-            device.validate_erase_operation(&op)?;
-            validate_neighbors(device, &op, region.start, region.end + 1)?;
+        let plan = plan_optimal_erase_region(&erasers, device.size(), region.start, region.end)?;
+        for op in &plan {
+            device.validate_erase_operation(op)?;
+            validate_neighbors(device, op, region.start, region.end + 1)?;
             if op.start < region.start || op.start as u64 + op.size as u64 > region.end as u64 + 1 {
                 // An erase/restore still temporarily destroys neighboring
                 // protected data. Its footprint needs the same authorization.
@@ -155,16 +196,22 @@ pub(super) async fn preflight<D: FlashDevice + ?Sized>(
                 }
             }
         }
+        erase_plans.push((region.clone(), plan));
     }
-    if let Some(sink) = policy.recovery.as_mut() {
+    let snapshot = if let Some(sink) = policy.recovery.as_mut() {
         // Snapshot once, before the first destructive command, rather than
         // overwriting recovery data after earlier regions have been changed.
         let mut image = vec![0; device.size() as usize];
         device.read(0, &mut image).await?;
         sink.persist(&image)?;
-        return Ok(Some(image));
-    }
-    Ok(None)
+        Some(image)
+    } else {
+        None
+    };
+    Ok(Preflighted {
+        snapshot,
+        erase_plans,
+    })
 }
 
 /// Refuse an erase whose block the device restricts. The whole block is
@@ -176,23 +223,6 @@ pub(super) fn check_erase_access<D: FlashDevice + ?Sized>(
 ) -> Result<()> {
     device.check_access(FlashAccess::Read, op.start, op.size)?;
     device.check_access(FlashAccess::Modify, op.start, op.size)
-}
-
-/// Check the erase plan of every included region before the first erase.
-pub(super) fn check_erase_plan_access<D: FlashDevice + ?Sized>(
-    device: &D,
-    layout: &Layout,
-) -> Result<()> {
-    layout.included_regions().try_for_each(|region| {
-        plan_optimal_erase_region(
-            &usable_erasers(device),
-            device.size(),
-            region.start,
-            region.end,
-        )?
-        .iter()
-        .try_for_each(|op| check_erase_access(device, op))
-    })
 }
 
 pub(super) fn validate_neighbors<D: FlashDevice + ?Sized>(

@@ -5,7 +5,7 @@
 
 use crate::erased::ErasedFlashDevice;
 use rflasher_core::chip::FlashChip;
-use rflasher_core::flash::{FlashContext, FlashDevice, ProbeResult};
+use rflasher_core::flash::{FlashContext, FlashDevice, ProbeResult, ProbeSource};
 use rflasher_core::sfdp::{SfdpInfo, SfdpMismatch};
 use rflasher_core::wp::{WpConfig, WpMode, WpRange, WpResult, WriteOptions};
 
@@ -26,12 +26,25 @@ pub struct ChipInfo {
     pub page_size: u16,
     /// Full chip details
     pub chip: FlashChip,
-    /// Whether chip was found in database (vs SFDP-only)
-    pub from_database: bool,
+    /// Provenance of chip metadata (database vs SFDP-only) and SFDP check
+    pub source: ProbeSource,
+}
+
+impl ChipInfo {
+    /// Whether the chip was found in the database (vs SFDP-only)
+    pub fn is_from_database(&self) -> bool {
+        self.source.is_from_database()
+    }
+
     /// SFDP information if available
-    pub sfdp: Option<SfdpInfo>,
+    pub fn sfdp(&self) -> Option<&SfdpInfo> {
+        self.source.sfdp()
+    }
+
     /// Mismatches between SFDP and database
-    pub mismatches: Vec<SfdpMismatch>,
+    pub fn mismatches(&self) -> &[SfdpMismatch] {
+        self.source.mismatches()
+    }
 }
 
 impl From<&FlashContext> for ChipInfo {
@@ -44,9 +57,7 @@ impl From<&FlashContext> for ChipInfo {
             total_size: ctx.chip.total_size,
             page_size: ctx.chip.page_size,
             chip: ctx.chip.clone(),
-            from_database: true,
-            sfdp: None,
-            mismatches: Vec::new(),
+            source: ProbeSource::Database { sfdp: None },
         }
     }
 }
@@ -61,9 +72,7 @@ impl From<ProbeResult> for ChipInfo {
             total_size: result.chip.total_size,
             page_size: result.chip.page_size,
             chip: result.chip,
-            from_database: result.from_database,
-            sfdp: result.sfdp,
-            mismatches: result.mismatches,
+            source: result.source,
         }
     }
 }

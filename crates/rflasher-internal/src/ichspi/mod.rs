@@ -1135,7 +1135,7 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
     }
 
     fn execute(&mut self, cmd: &mut SpiCommand<'_>) -> CoreResult<()> {
-        use rflasher_core::spi::{AddressWidth, IoMode};
+        use rflasher_core::spi::{IoMode, SpiAddress};
 
         // SpiMaster requires software sequencing mode
         if self.mode == SpiMode::HardwareSequencing {
@@ -1184,25 +1184,21 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
         write_len += 1;
 
         // Add address if present
-        if let Some(addr) = cmd.address {
-            match cmd.address_width {
-                AddressWidth::ThreeByte => {
-                    Self::check_swseq_range(addr, cmd.write_data.len().max(cmd.read_buf.len()))
-                        .map_err(InternalError::to_core_error)?;
-                    writearr[1] = ((addr >> 16) & 0xff) as u8;
-                    writearr[2] = ((addr >> 8) & 0xff) as u8;
-                    writearr[3] = (addr & 0xff) as u8;
-                    write_len += 3;
-                }
-                AddressWidth::FourByte => {
-                    // Intel swseq doesn't support 4-byte addresses
-                    log::debug!("4-byte addressing not supported by Intel swseq");
-                    return Err(CoreError::OpcodeNotSupported);
-                }
-                AddressWidth::None => {
-                    // Address provided but width is None - shouldn't happen but handle it
-                }
+        match cmd.address {
+            SpiAddress::ThreeByte(addr) => {
+                Self::check_swseq_range(addr, cmd.write_data.len().max(cmd.read_buf.len()))
+                    .map_err(InternalError::to_core_error)?;
+                writearr[1] = ((addr >> 16) & 0xff) as u8;
+                writearr[2] = ((addr >> 8) & 0xff) as u8;
+                writearr[3] = (addr & 0xff) as u8;
+                write_len += 3;
             }
+            SpiAddress::FourByte(_) => {
+                // Intel swseq doesn't support 4-byte addresses
+                log::debug!("4-byte addressing not supported by Intel swseq");
+                return Err(CoreError::OpcodeNotSupported);
+            }
+            SpiAddress::None => {}
         }
 
         // Add write data if present

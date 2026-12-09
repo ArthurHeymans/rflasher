@@ -354,7 +354,7 @@ async fn print_chip_info(handle: &mut FlashHandle) {
         println!();
 
         // Show source of chip info
-        if info.from_database {
+        if info.is_from_database() {
             println!("Source:          Database");
         } else {
             println!("Source:          SFDP (chip not in database)");
@@ -375,7 +375,7 @@ async fn print_chip_info(handle: &mut FlashHandle) {
         println!("Page size:       {} bytes", info.page_size);
 
         // Show SFDP status
-        if info.sfdp.is_some() {
+        if info.sfdp().is_some() {
             println!("SFDP:            Supported");
         } else {
             println!("SFDP:            Not detected");
@@ -416,11 +416,11 @@ async fn print_chip_info(handle: &mut FlashHandle) {
         }
 
         // Show SFDP mismatches if any
-        if !info.mismatches.is_empty() {
+        if !info.mismatches().is_empty() {
             println!();
             println!("SFDP Mismatches:");
             println!("----------------");
-            for mismatch in &info.mismatches {
+            for mismatch in info.mismatches() {
                 println!("  {}", mismatch);
             }
         }

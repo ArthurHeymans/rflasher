@@ -140,28 +140,26 @@ impl RflasherApp {
                 }
                 AsyncMessage::ProbeComplete(result) => {
                     self.operation = OperationState::Idle;
+                    let from_database = result.is_from_database();
+                    let mismatch_count = result.mismatches().len();
                     let chip_name = result.chip.name.clone();
                     let size = result.chip.total_size;
                     self.chip_info = Some(ChipInfo {
                         chip: result.chip,
                         size,
-                        from_database: result.from_database,
+                        from_database,
                     });
-                    let source = if result.from_database {
-                        "database"
-                    } else {
-                        "SFDP"
-                    };
+                    let source = if from_database { "database" } else { "SFDP" };
                     self.status.success(format!(
                         "Detected: {} ({} KB) [from {}]",
                         chip_name,
                         size / 1024,
                         source
                     ));
-                    if !result.mismatches.is_empty() {
+                    if mismatch_count > 0 {
                         self.status.warn(format!(
                             "{} mismatch(es) between SFDP and database",
-                            result.mismatches.len()
+                            mismatch_count
                         ));
                     }
                 }

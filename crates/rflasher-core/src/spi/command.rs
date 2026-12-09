@@ -1,6 +1,6 @@
 //! SPI command structure
 
-use super::{AddressWidth, IoMode};
+use super::{AddressWidth, IoMode, SpiAddress};
 
 /// A single SPI transaction
 ///
@@ -10,11 +10,8 @@ pub struct SpiCommand<'a> {
     /// The opcode byte
     pub opcode: u8,
 
-    /// Address (if any)
-    pub address: Option<u32>,
-
-    /// Address width
-    pub address_width: AddressWidth,
+    /// Address phase (presence and width paired by construction)
+    pub address: SpiAddress,
 
     /// I/O mode
     pub io_mode: IoMode,
@@ -34,8 +31,7 @@ impl<'a> SpiCommand<'a> {
     pub fn simple(opcode: u8) -> Self {
         Self {
             opcode,
-            address: None,
-            address_width: AddressWidth::None,
+            address: SpiAddress::None,
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],
@@ -47,8 +43,7 @@ impl<'a> SpiCommand<'a> {
     pub fn read_reg(opcode: u8, buf: &'a mut [u8]) -> Self {
         Self {
             opcode,
-            address: None,
-            address_width: AddressWidth::None,
+            address: SpiAddress::None,
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],
@@ -60,8 +55,7 @@ impl<'a> SpiCommand<'a> {
     pub fn write_reg(opcode: u8, data: &'a [u8]) -> Self {
         Self {
             opcode,
-            address: None,
-            address_width: AddressWidth::None,
+            address: SpiAddress::None,
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: data,
@@ -73,8 +67,7 @@ impl<'a> SpiCommand<'a> {
     pub fn read_3b(opcode: u8, addr: u32, buf: &'a mut [u8]) -> Self {
         Self {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],
@@ -86,8 +79,7 @@ impl<'a> SpiCommand<'a> {
     pub fn read_4b(opcode: u8, addr: u32, buf: &'a mut [u8]) -> Self {
         Self {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::FourByte,
+            address: SpiAddress::FourByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],
@@ -99,8 +91,7 @@ impl<'a> SpiCommand<'a> {
     pub fn write_3b(opcode: u8, addr: u32, data: &'a [u8]) -> Self {
         Self {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: data,
@@ -112,8 +103,7 @@ impl<'a> SpiCommand<'a> {
     pub fn write_4b(opcode: u8, addr: u32, data: &'a [u8]) -> Self {
         Self {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::FourByte,
+            address: SpiAddress::FourByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: data,
@@ -125,8 +115,7 @@ impl<'a> SpiCommand<'a> {
     pub fn erase_3b(opcode: u8, addr: u32) -> Self {
         Self {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],
@@ -138,8 +127,7 @@ impl<'a> SpiCommand<'a> {
     pub fn erase_4b(opcode: u8, addr: u32) -> Self {
         Self {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::FourByte,
+            address: SpiAddress::FourByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],
@@ -174,6 +162,16 @@ impl<'a> SpiCommand<'a> {
         self.address.is_some()
     }
 
+    /// Returns the address width of this command
+    pub fn address_width(&self) -> AddressWidth {
+        self.address.width()
+    }
+
+    /// Returns the raw address value, if present
+    pub fn address_value(&self) -> Option<u32> {
+        self.address.value()
+    }
+
     /// Calculate the number of wire bytes occupied by the dummy phase.
     ///
     /// Dummy cycles are clock cycles transferred over the address-phase lines
@@ -185,7 +183,7 @@ impl<'a> SpiCommand<'a> {
     /// Calculate the total number of bytes to transfer (for timing/buffer allocation)
     pub fn total_bytes(&self) -> usize {
         let mut total = 1; // opcode
-        total += self.address_width.bytes() as usize;
+        total += self.address.bytes() as usize;
         total += self.dummy_bytes();
         total += self.write_data.len();
         total += self.read_buf.len();
@@ -196,7 +194,7 @@ impl<'a> SpiCommand<'a> {
     ///
     /// This is useful for pre-allocating buffers in programmer implementations.
     pub fn header_len(&self) -> usize {
-        1 + self.address_width.bytes() as usize + self.dummy_bytes()
+        1 + self.address.bytes() as usize + self.dummy_bytes()
     }
 
     /// Encode the command header (opcode + address + dummy bytes) into a buffer
@@ -228,10 +226,7 @@ impl<'a> SpiCommand<'a> {
         offset += 1;
 
         // Address (if present)
-        if let Some(addr) = self.address {
-            self.address_width.encode(addr, &mut buf[offset..]);
-            offset += self.address_width.bytes() as usize;
-        }
+        offset += self.address.encode(&mut buf[offset..]);
 
         // Dummy bytes (filled with 0xFF)
         let dummy_bytes = self.dummy_bytes();
@@ -244,21 +239,17 @@ impl<'a> SpiCommand<'a> {
     /// Prepare a single-I/O outbound byte frame (`opcode + address + dummy + write_data`).
     ///
     /// Rejects non-single I/O modes (`Error::IoModeNotSupported`), 3-byte
-    /// addresses above `0xFF_FFFF` (`Error::AddressOutOfBounds`), mismatched
-    /// address/width pairs, and non-byte-aligned dummy cycle counts
-    /// (`Error::SpiTransferFailed`).
+    /// addresses above `0xFF_FFFF` (`Error::AddressOutOfBounds`), and
+    /// non-byte-aligned dummy cycle counts (`Error::SpiTransferFailed`).
     #[cfg(feature = "alloc")]
     pub fn single_io_frame(&self) -> crate::error::Result<alloc::vec::Vec<u8>> {
         if self.io_mode != IoMode::Single {
             return Err(crate::error::Error::IoModeNotSupported);
         }
-        match (self.address_width, self.address) {
-            (AddressWidth::None, None) | (AddressWidth::FourByte, Some(_)) => {}
-            (AddressWidth::ThreeByte, Some(addr)) if addr <= 0x00FF_FFFF => {}
-            (AddressWidth::ThreeByte, Some(_)) => {
-                return Err(crate::error::Error::AddressOutOfBounds);
-            }
-            _ => return Err(crate::error::Error::SpiTransferFailed),
+        if let SpiAddress::ThreeByte(addr) = self.address
+            && addr > 0x00FF_FFFF
+        {
+            return Err(crate::error::Error::AddressOutOfBounds);
         }
         if !self.dummy_cycles.is_multiple_of(8) {
             return Err(crate::error::Error::SpiTransferFailed);
@@ -288,8 +279,7 @@ mod tests {
         // DualOut (1-1-2): address/dummy phase is 1 line, 8 cycles = 1 byte
         let dual_out = SpiCommand {
             opcode: 0x3B,
-            address: Some(0x123456),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(0x123456),
             io_mode: IoMode::DualOut,
             dummy_cycles: 8,
             write_data: &[],
@@ -300,8 +290,7 @@ mod tests {
         // DualIo (1-2-2): address/dummy phase is 2 lines, 4 cycles = 1 byte
         let dual_io = SpiCommand {
             opcode: 0xBB,
-            address: Some(0x123456),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(0x123456),
             io_mode: IoMode::DualIo,
             dummy_cycles: 4,
             write_data: &[],
@@ -312,8 +301,7 @@ mod tests {
         // QuadIo (1-4-4): address/dummy phase is 4 lines, 6 cycles = 3 bytes
         let quad_io = SpiCommand {
             opcode: 0xEB,
-            address: Some(0x123456),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(0x123456),
             io_mode: IoMode::QuadIo,
             dummy_cycles: 6,
             write_data: &[],
@@ -353,30 +341,5 @@ mod tests {
 
         let oob_3b = SpiCommand::read_3b(0x03, 0x0100_0000, &mut buf);
         assert_eq!(oob_3b.single_io_frame(), Err(Error::AddressOutOfBounds));
-
-        let missing_addr = SpiCommand {
-            opcode: 0x03,
-            address: None,
-            address_width: AddressWidth::ThreeByte,
-            io_mode: IoMode::Single,
-            dummy_cycles: 0,
-            write_data: &[],
-            read_buf: &mut buf,
-        };
-        assert_eq!(
-            missing_addr.single_io_frame(),
-            Err(Error::SpiTransferFailed)
-        );
-
-        let extra_addr = SpiCommand {
-            opcode: 0x9F,
-            address: Some(0),
-            address_width: AddressWidth::None,
-            io_mode: IoMode::Single,
-            dummy_cycles: 0,
-            write_data: &[],
-            read_buf: &mut buf,
-        };
-        assert_eq!(extra_addr.single_io_frame(), Err(Error::SpiTransferFailed));
     }
 }
