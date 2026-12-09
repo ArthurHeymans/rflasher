@@ -6,5 +6,5 @@
 pub mod bitbang;
 mod traits;
 
-pub use bitbang::{BitbangDualIo, BitbangQuadIo, BitbangSpiMaster};
+pub use bitbang::{BitbangPins, DataLines};
 pub use traits::*;
