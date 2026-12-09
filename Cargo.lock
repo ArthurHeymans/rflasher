@@ -3057,6 +3057,7 @@ dependencies = [
  "bitflags 2.13.1",
  "futures-lite",
  "log",
+ "proptest",
  "rflasher-chip-types",
  "rflasher-chips",
  "serde",
