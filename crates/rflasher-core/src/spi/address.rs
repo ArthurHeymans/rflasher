@@ -50,6 +50,60 @@ impl AddressWidth {
     }
 }
 
+/// A 24-bit SPI flash address (`0..=0x00FF_FFFF`).
+///
+/// Enforces at construction that the address fits in 3 wire bytes without
+/// silent truncation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Addr24(u32);
+
+impl Addr24 {
+    /// Address zero.
+    pub const ZERO: Self = Self(0);
+
+    /// Maximum representable 24-bit address value (`0x00FF_FFFF`, 16 MiB - 1).
+    pub const MAX_VALUE: u32 = 0x00FF_FFFF;
+
+    /// Maximum representable 24-bit address (`0x00FF_FFFF`, 16 MiB - 1).
+    pub const MAX: Self = Self(Self::MAX_VALUE);
+
+    /// Construct a 24-bit address, returning `None` if `addr > 0x00FF_FFFF`.
+    pub const fn new(addr: u32) -> Option<Self> {
+        if addr <= Self::MAX_VALUE {
+            Some(Self(addr))
+        } else {
+            None
+        }
+    }
+
+    /// Construct a 24-bit address, returning `Error::AddressOutOfBounds` if `addr > 0x00FF_FFFF`.
+    pub const fn try_new(addr: u32) -> crate::error::Result<Self> {
+        match Self::new(addr) {
+            Some(a) => Ok(a),
+            None => Err(crate::error::Error::AddressOutOfBounds),
+        }
+    }
+
+    /// Return the underlying `u32` value (guaranteed `<= 0x00FF_FFFF`).
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for Addr24 {
+    type Error = crate::error::Error;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Addr24> for u32 {
+    fn from(value: Addr24) -> Self {
+        value.0
+    }
+}
+
 /// Address phase of an SPI command, pairing presence and width by construction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SpiAddress {
@@ -57,7 +111,7 @@ pub enum SpiAddress {
     #[default]
     None,
     /// 3-byte (24-bit) address.
-    ThreeByte(u32),
+    ThreeByte(Addr24),
     /// 4-byte (32-bit) address.
     FourByte(u32),
 }
@@ -76,7 +130,8 @@ impl SpiAddress {
     pub const fn value(self) -> Option<u32> {
         match self {
             Self::None => None,
-            Self::ThreeByte(addr) | Self::FourByte(addr) => Some(addr),
+            Self::ThreeByte(addr) => Some(addr.get()),
+            Self::FourByte(addr) => Some(addr),
         }
     }
 
@@ -100,7 +155,7 @@ impl SpiAddress {
         match self {
             Self::None => 0,
             Self::ThreeByte(addr) => {
-                AddressWidth::ThreeByte.encode(addr, buf);
+                AddressWidth::ThreeByte.encode(addr.get(), buf);
                 3
             }
             Self::FourByte(addr) => {

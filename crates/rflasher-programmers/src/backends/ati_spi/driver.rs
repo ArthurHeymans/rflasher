@@ -83,11 +83,8 @@ fn prepare_command(cmd: &SpiCommand<'_>) -> CoreResult<PreparedCommand> {
     check_io_mode_supported(cmd.io_mode, SpiFeatures::empty())?;
     // The command register has room for an opcode and only three address bytes.
     // In particular, a fourth address byte cannot be shifted out in read mode.
-    match cmd.address {
-        SpiAddress::None => {}
-        SpiAddress::ThreeByte(address) if address <= 0xff_ffff => {}
-        SpiAddress::ThreeByte(_) => return Err(CoreError::AddressOutOfBounds),
-        SpiAddress::FourByte(_) => return Err(CoreError::OpcodeNotSupported),
+    if matches!(cmd.address, SpiAddress::FourByte(_)) {
+        return Err(CoreError::OpcodeNotSupported);
     }
     if !cmd.dummy_cycles.is_multiple_of(8)
         || cmd.write_data.len() > SPI_TRANSFER_SIZE
@@ -740,8 +737,10 @@ mod tests {
 
     #[test]
     fn read_framing_keeps_dummy_clocks_in_the_receive_phase() {
+        use rflasher_core::spi::Addr24;
+        let a123456 = Addr24::new(0x123456).unwrap();
         let mut buf = [0; MAX_READ_SIZE];
-        let sfdp = SpiCommand::read_3b(0x5a, 0x123456, &mut buf).with_dummy_cycles(8);
+        let sfdp = SpiCommand::read_3b(0x5a, a123456, &mut buf).with_dummy_cycles(8);
         let prepared = prepare_command(&sfdp).unwrap();
         assert_eq!(prepared.write, [0x5a, 0x12, 0x34, 0x56]);
         assert_eq!(prepared.discard, 1);
@@ -751,12 +750,13 @@ mod tests {
         let prepared = prepare_command(&uid).unwrap();
         assert_eq!(prepared.write, [0x4b]);
         assert_eq!((prepared.discard, prepared.receive_len), (4, 12));
-        let long_dummy = SpiCommand::read_3b(0x0b, 0, &mut buf).with_dummy_cycles(248);
+        let long_dummy = SpiCommand::read_3b(0x0b, Addr24::ZERO, &mut buf).with_dummy_cycles(248);
         assert!(prepare_command(&long_dummy).unwrap().receive_len <= SPI_TRANSFER_SIZE);
     }
 
     #[test]
     fn rejects_unrepresentable_frames_and_keeps_a_full_page_write() {
+        use rflasher_core::spi::Addr24;
         let mut buf = [0; SPI_TRANSFER_SIZE];
         assert!(matches!(
             prepare_command(&SpiCommand::read_4b(0x13, 0, &mut buf[..8])),
@@ -770,7 +770,6 @@ mod tests {
             prepare_command(&SpiCommand::write_4b(0x12, 0, &[1])),
             Err(CoreError::OpcodeNotSupported)
         ));
-        assert!(prepare_command(&SpiCommand::read_3b(3, 0x1000000, &mut buf[..8])).is_err());
         assert!(
             prepare_command(&SpiCommand::read_reg(0x4b, &mut buf[..8]).with_dummy_cycles(7))
                 .is_err()
@@ -778,7 +777,7 @@ mod tests {
         assert!(prepare_command(&SpiCommand::read_reg(0x9f, &mut buf)).is_err());
         assert!(
             prepare_command(
-                &SpiCommand::read_3b(0x3b, 0, &mut buf[..8])
+                &SpiCommand::read_3b(0x3b, Addr24::ZERO, &mut buf[..8])
                     .with_io_mode(rflasher_core::spi::IoMode::DualOut)
             )
             .is_err()
@@ -787,7 +786,12 @@ mod tests {
         duplex.write_data = &[1];
         assert!(prepare_command(&duplex).is_err());
 
-        let prepared = prepare_command(&SpiCommand::write_3b(2, 0x123456, &[0xa5; 256])).unwrap();
+        let prepared = prepare_command(&SpiCommand::write_3b(
+            2,
+            Addr24::new(0x123456).unwrap(),
+            &[0xa5; 256],
+        ))
+        .unwrap();
         assert_eq!(&prepared.write[..4], &[2, 0x12, 0x34, 0x56]);
         assert_eq!(prepared.write.len(), 260);
         assert_eq!(prepared.receive_len, 0);
@@ -824,8 +828,11 @@ mod tests {
         ctrl.r600().sw_data[0].set(u32::from_le_bytes([0xaa, b'S', b'F', b'D']));
         ctrl.r600().sw_data[1].set(u32::from_le_bytes([b'P', 0, 0, 0]));
         let mut buf = [0; 4];
+        use rflasher_core::spi::Addr24;
         futures_lite::future::block_on(
-            ctrl.execute(&mut SpiCommand::read_3b(0x5a, 0, &mut buf).with_dummy_cycles(8)),
+            ctrl.execute(
+                &mut SpiCommand::read_3b(0x5a, Addr24::ZERO, &mut buf).with_dummy_cycles(8),
+            ),
         )
         .unwrap();
         assert_eq!(&buf, b"SFDP");
@@ -839,8 +846,12 @@ mod tests {
 
         ctrl.r600().sw_status.set(1);
         let page: Vec<u8> = (0..=255).collect();
-        futures_lite::future::block_on(ctrl.execute(&mut SpiCommand::write_3b(2, 0x123456, &page)))
-            .unwrap();
+        futures_lite::future::block_on(ctrl.execute(&mut SpiCommand::write_3b(
+            2,
+            Addr24::new(0x123456).unwrap(),
+            &page,
+        )))
+        .unwrap();
         assert_eq!(ctrl.r600().sw_command.get(), 0x12345602);
         assert_eq!(ctrl.r600().sw_data[0].get(), 0x00010203);
         assert_eq!(ctrl.r600().sw_data[63].get(), 0xfcfdfeff);

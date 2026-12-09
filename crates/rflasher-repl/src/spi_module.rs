@@ -4,7 +4,7 @@
 
 use rflasher_core::programmer::SpiMaster;
 use rflasher_core::spi::opcodes;
-use rflasher_core::spi::{AddressWidth, IoMode, SpiCommand};
+use rflasher_core::spi::{Addr24, IoMode, SpiAddress, SpiCommand};
 use std::sync::{Arc, Mutex};
 use steel::rvals::SteelVal;
 use steel::steel_vm::builtin::BuiltInModule;
@@ -172,14 +172,11 @@ fn checked_u32(name: &str, value: isize) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| format!("{name} must be in 0..={}, got {value}", u32::MAX))
 }
 
-fn checked_addr_3b(value: isize) -> Result<u32, String> {
+fn checked_addr_3b(value: isize) -> Result<Addr24, String> {
     let addr = checked_u32("address", value)?;
-    if addr > 0x00FF_FFFF {
-        return Err(format!(
-            "3-byte address must be in 0..=0xFFFFFF, got 0x{addr:X} (use the -4b command)"
-        ));
-    }
-    Ok(addr)
+    Addr24::new(addr).ok_or_else(|| {
+        format!("3-byte address must be in 0..=0xFFFFFF, got 0x{addr:X} (use the -4b command)")
+    })
 }
 
 fn checked_usize(name: &str, value: isize) -> Result<usize, String> {
@@ -326,10 +323,9 @@ fn register_spi_commands<M: SpiMaster + Send + 'static>(
             spi_read_multi(
                 &m,
                 checked_u8("opcode", opcode)?,
-                checked_addr_3b(addr)?,
+                SpiAddress::ThreeByte(checked_addr_3b(addr)?),
                 checked_usize("len", len)?,
                 IoMode::DualOut,
-                AddressWidth::ThreeByte,
             )
         },
     );
@@ -341,10 +337,9 @@ fn register_spi_commands<M: SpiMaster + Send + 'static>(
             spi_read_multi(
                 &m,
                 checked_u8("opcode", opcode)?,
-                checked_addr_3b(addr)?,
+                SpiAddress::ThreeByte(checked_addr_3b(addr)?),
                 checked_usize("len", len)?,
                 IoMode::DualIo,
-                AddressWidth::ThreeByte,
             )
         },
     );
@@ -357,10 +352,9 @@ fn register_spi_commands<M: SpiMaster + Send + 'static>(
             spi_read_multi(
                 &m,
                 checked_u8("opcode", opcode)?,
-                checked_addr_3b(addr)?,
+                SpiAddress::ThreeByte(checked_addr_3b(addr)?),
                 checked_usize("len", len)?,
                 IoMode::QuadOut,
-                AddressWidth::ThreeByte,
             )
         },
     );
@@ -372,10 +366,9 @@ fn register_spi_commands<M: SpiMaster + Send + 'static>(
             spi_read_multi(
                 &m,
                 checked_u8("opcode", opcode)?,
-                checked_addr_3b(addr)?,
+                SpiAddress::ThreeByte(checked_addr_3b(addr)?),
                 checked_usize("len", len)?,
                 IoMode::QuadIo,
-                AddressWidth::ThreeByte,
             )
         },
     );
@@ -450,28 +443,44 @@ fn register_spi_commands<M: SpiMaster + Send + 'static>(
 
     let m = Arc::clone(master);
     module.register_fn("sector-erase", move |addr: isize| {
-        erase_block(&m, opcodes::SE_20, checked_addr_3b(addr)?, false)
+        erase_block(
+            &m,
+            opcodes::SE_20,
+            SpiAddress::ThreeByte(checked_addr_3b(addr)?),
+        )
     });
 
     let m = Arc::clone(master);
     module.register_fn("block-erase-32k", move |addr: isize| {
-        erase_block(&m, opcodes::BE_52, checked_addr_3b(addr)?, false)
+        erase_block(
+            &m,
+            opcodes::BE_52,
+            SpiAddress::ThreeByte(checked_addr_3b(addr)?),
+        )
     });
 
     let m = Arc::clone(master);
     module.register_fn("block-erase-64k", move |addr: isize| {
-        erase_block(&m, opcodes::BE_D8, checked_addr_3b(addr)?, false)
+        erase_block(
+            &m,
+            opcodes::BE_D8,
+            SpiAddress::ThreeByte(checked_addr_3b(addr)?),
+        )
     });
 
     // Page program helpers
     let m = Arc::clone(master);
     module.register_fn("page-program", move |addr: isize, data: SteelVal| {
-        page_program(&m, checked_addr_3b(addr)?, data, false)
+        page_program(&m, SpiAddress::ThreeByte(checked_addr_3b(addr)?), data)
     });
 
     let m = Arc::clone(master);
     module.register_fn("page-program-4b", move |addr: isize, data: SteelVal| {
-        page_program(&m, checked_u32("address", addr)?, data, true)
+        page_program(
+            &m,
+            SpiAddress::FourByte(checked_u32("address", addr)?),
+            data,
+        )
     });
 }
 
@@ -737,8 +746,10 @@ fn spi_execute<M: SpiMaster>(
 
     let address = match address {
         None => rflasher_core::spi::SpiAddress::None,
-        Some(a) if a <= 0xFFFFFF => rflasher_core::spi::SpiAddress::ThreeByte(a),
-        Some(a) => rflasher_core::spi::SpiAddress::FourByte(a),
+        Some(a) => match rflasher_core::spi::Addr24::new(a) {
+            Some(a24) => rflasher_core::spi::SpiAddress::ThreeByte(a24),
+            None => rflasher_core::spi::SpiAddress::FourByte(a),
+        },
     };
 
     let mut cmd = SpiCommand {
@@ -803,7 +814,7 @@ fn spi_write_reg<M: SpiMaster>(
 fn spi_read_3b<M: SpiMaster>(
     master: &SharedMaster<M>,
     opcode: u8,
-    addr: u32,
+    addr: Addr24,
     len: usize,
 ) -> Result<SteelVal, String> {
     let mut m = master.lock().map_err(|e| format!("lock error: {}", e))?;
@@ -833,10 +844,9 @@ fn spi_read_4b<M: SpiMaster>(
 fn spi_read_multi<M: SpiMaster>(
     master: &SharedMaster<M>,
     opcode: u8,
-    addr: u32,
+    address: SpiAddress,
     len: usize,
     io_mode: IoMode,
-    addr_width: AddressWidth,
 ) -> Result<SteelVal, String> {
     let mut m = master.lock().map_err(|e| format!("lock error: {}", e))?;
 
@@ -847,12 +857,6 @@ fn spi_read_multi<M: SpiMaster>(
         IoMode::DualIo => 4,
         IoMode::QuadIo => 6,
         _ => 0,
-    };
-
-    let address = match addr_width {
-        AddressWidth::None => rflasher_core::spi::SpiAddress::None,
-        AddressWidth::ThreeByte => rflasher_core::spi::SpiAddress::ThreeByte(addr),
-        AddressWidth::FourByte => rflasher_core::spi::SpiAddress::FourByte(addr),
     };
 
     let mut cmd = SpiCommand {
@@ -872,7 +876,7 @@ fn spi_read_multi<M: SpiMaster>(
 fn spi_write_3b<M: SpiMaster>(
     master: &SharedMaster<M>,
     opcode: u8,
-    addr: u32,
+    addr: Addr24,
     data: SteelVal,
 ) -> Result<SteelVal, String> {
     let mut m = master.lock().map_err(|e| format!("lock error: {}", e))?;
@@ -954,7 +958,7 @@ fn write_status<M: SpiMaster>(
 
 fn read_sfdp<M: SpiMaster>(
     master: &SharedMaster<M>,
-    addr: u32,
+    addr: Addr24,
     len: usize,
 ) -> Result<SteelVal, String> {
     let mut m = master.lock().map_err(|e| format!("lock error: {}", e))?;
@@ -963,7 +967,7 @@ fn read_sfdp<M: SpiMaster>(
 
     let mut cmd = SpiCommand {
         opcode: opcodes::RDSFDP,
-        address: rflasher_core::spi::SpiAddress::ThreeByte(addr),
+        address: SpiAddress::ThreeByte(addr),
         io_mode: IoMode::Single,
         dummy_cycles: 8,
         write_data: &[],
@@ -992,8 +996,7 @@ fn wait_ready<M: SpiMaster>(master: &SharedMaster<M>, timeout_us: u32) -> Result
 fn erase_block<M: SpiMaster>(
     master: &SharedMaster<M>,
     opcode: u8,
-    addr: u32,
-    use_4byte: bool,
+    address: SpiAddress,
 ) -> Result<bool, String> {
     let mut m = master.lock().map_err(|e| format!("lock error: {}", e))?;
 
@@ -1002,10 +1005,10 @@ fn erase_block<M: SpiMaster>(
     block_on(m.execute(&mut wren)).map_err(|e| format!("WREN error: {}", e))?;
 
     // Send erase command
-    let mut cmd = if use_4byte {
-        SpiCommand::erase_4b(opcode, addr)
-    } else {
-        SpiCommand::erase_3b(opcode, addr)
+    let mut cmd = match address {
+        SpiAddress::FourByte(addr) => SpiCommand::erase_4b(opcode, addr),
+        SpiAddress::ThreeByte(addr) => SpiCommand::erase_3b(opcode, addr),
+        SpiAddress::None => SpiCommand::simple(opcode),
     };
     block_on(m.execute(&mut cmd)).map_err(|e| format!("erase error: {}", e))?;
 
@@ -1014,9 +1017,8 @@ fn erase_block<M: SpiMaster>(
 
 fn page_program<M: SpiMaster>(
     master: &SharedMaster<M>,
-    addr: u32,
+    address: SpiAddress,
     data: SteelVal,
-    use_4byte: bool,
 ) -> Result<bool, String> {
     let bytes = steel_to_bytes(&data)?;
 
@@ -1035,10 +1037,10 @@ fn page_program<M: SpiMaster>(
     block_on(m.execute(&mut wren)).map_err(|e| format!("WREN error: {}", e))?;
 
     // Send page program command
-    let mut cmd = if use_4byte {
-        SpiCommand::write_4b(opcodes::PP_4B, addr, &bytes)
-    } else {
-        SpiCommand::write_3b(opcodes::PP, addr, &bytes)
+    let mut cmd = match address {
+        SpiAddress::FourByte(addr) => SpiCommand::write_4b(opcodes::PP_4B, addr, &bytes),
+        SpiAddress::ThreeByte(addr) => SpiCommand::write_3b(opcodes::PP, addr, &bytes),
+        SpiAddress::None => SpiCommand::write_reg(opcodes::PP, &bytes),
     };
     block_on(m.execute(&mut cmd)).map_err(|e| format!("page program error: {}", e))?;
 

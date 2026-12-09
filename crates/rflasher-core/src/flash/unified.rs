@@ -53,12 +53,8 @@ pub async fn smart_write_with_policy<D: FlashDevice + ?Sized, P: WriteProgress>(
     }
     let layout = region_layout(0, device.size())?;
     let auth = preflight(device, &layout, policy).await?;
-    progress.reading(data.len());
-    let plan = prepare_smart_region(device, 0, data, &auth, |n| {
-        progress.read_progress(n);
-    })
-    .await?;
-    let stats = execute_prepared_region(device, &plan, data, progress, &auth).await?;
+    let prepared = prepare_smart_write(auth, &[(0, data)], progress).await?;
+    let stats = prepared.execute(progress).await?;
     progress.complete(&stats);
     Ok(stats)
 }
@@ -78,12 +74,8 @@ pub async fn smart_write_region_with_policy<D: FlashDevice + ?Sized, P: WritePro
     }
     let len = u32::try_from(data.len()).map_err(|_| Error::AddressOutOfBounds)?;
     let auth = preflight(device, &region_layout(addr, len)?, policy).await?;
-    progress.reading(data.len());
-    let plan = prepare_smart_region(device, addr, data, &auth, |n| {
-        progress.read_progress(n);
-    })
-    .await?;
-    let stats = execute_prepared_region(device, &plan, data, progress, &auth).await?;
+    let prepared = prepare_smart_write(auth, &[(addr, data)], progress).await?;
+    let stats = prepared.execute(progress).await?;
     progress.complete(&stats);
     Ok(stats)
 }
@@ -101,42 +93,20 @@ pub async fn smart_write_by_layout_with_policy<D: FlashDevice + ?Sized, P: Write
     }
     let auth = preflight(device, layout, policy).await?;
 
-    let included: Vec<_> = layout.included_regions().collect();
-    if included.is_empty() {
+    let regions: Vec<_> = layout
+        .included_regions()
+        .map(|r| (r.start, &image[r.start as usize..=r.end as usize]))
+        .collect();
+    if regions.is_empty() {
         let stats = WriteStats::default();
         progress.complete(&stats);
         return Ok(stats);
     }
 
-    let total_bytes: usize = included.iter().map(|r| r.size() as usize).sum();
-    progress.reading(total_bytes);
-
-    let mut plans = Vec::with_capacity(included.len());
-    let mut overall_bytes_read = 0usize;
-    for region in &included {
-        let region_data = &image[region.start as usize..=region.end as usize];
-        let read_offset = overall_bytes_read;
-        let plan = prepare_smart_region(device, region.start, region_data, &auth, |n| {
-            progress.read_progress(read_offset + n)
-        })
-        .await?;
-        overall_bytes_read += region_data.len();
-        plans.push((plan, region_data));
-    }
-
-    let mut combined_stats = WriteStats::default();
-    for (plan, region_data) in &plans {
-        let stats = execute_prepared_region(device, plan, region_data, progress, &auth).await?;
-        combined_stats.bytes_changed += stats.bytes_changed;
-        combined_stats.erases_performed += stats.erases_performed;
-        combined_stats.bytes_erased += stats.bytes_erased;
-        combined_stats.writes_performed += stats.writes_performed;
-        combined_stats.bytes_written += stats.bytes_written;
-        combined_stats.flash_modified |= stats.flash_modified;
-    }
-
-    progress.complete(&combined_stats);
-    Ok(combined_stats)
+    let prepared = prepare_smart_write(auth, &regions, progress).await?;
+    let stats = prepared.execute(progress).await?;
+    progress.complete(&stats);
+    Ok(stats)
 }
 
 /// Preflight all included regions before the first erase.
@@ -147,8 +117,8 @@ pub async fn erase_by_layout_with_policy<D: FlashDevice + ?Sized>(
 ) -> Result<()> {
     let auth = preflight(device, layout, policy)
         .await?
-        .authorize_erases(device)?;
-    erase_authorized(device, &auth).await
+        .authorize_erases()?;
+    erase_authorized(auth).await
 }
 
 /// Erase a region with explicit policy and verified neighbor restoration.
@@ -163,8 +133,8 @@ pub async fn erase_region_with_policy<D: FlashDevice + ?Sized>(
     layout.add_region(requested);
     let auth = preflight(device, &layout, policy)
         .await?
-        .authorize_erases(device)?;
-    erase_authorized(device, &auth).await
+        .authorize_erases()?;
+    erase_authorized(auth).await
 }
 
 /// Write a region with safe defaults (no dangerous-region authorization).
@@ -274,14 +244,60 @@ pub async fn read_with_progress<D: FlashDevice + ?Sized, P: WriteProgress>(
     Ok(())
 }
 
-/// Validated erase and write plan for a single region, computed from a single
-/// read of the region (or sliced from the preflight recovery snapshot).
-struct PreparedSmartRegion {
+/// Validated erase and write plan for a single region, owned by
+/// [`PreparedSmartWrite`].
+struct PreparedSmartRegion<'data> {
     addr: u32,
-    len: u32,
+    data: &'data [u8],
     bytes_changed: usize,
     erase_ops: Vec<OptimalEraseOp>,
     write_ranges: Vec<WriteRange>,
+}
+
+/// Preflighted, content-planned smart write bound to the exact [`FlashDevice`]
+/// and payload slices it was validated against.
+///
+/// Only constructible from [`Preflighted`], and consumed by [`Self::execute`]
+/// so plans cannot be replayed or applied to a different device or payload.
+struct PreparedSmartWrite<'d, 'data, D: FlashDevice + ?Sized> {
+    device: &'d mut D,
+    plans: Vec<PreparedSmartRegion<'data>>,
+}
+
+/// Plan and validate every preflighted region before any mutation occurs.
+async fn prepare_smart_write<'d, 'data, D: FlashDevice + ?Sized, P: WriteProgress>(
+    auth: Preflighted<'d, D>,
+    regions: &[(u32, &'data [u8])],
+    progress: &mut P,
+) -> Result<PreparedSmartWrite<'d, 'data, D>> {
+    let (device, snapshot, preflighted_regions) = auth.into_write_parts();
+    if regions.len() != preflighted_regions.len()
+        || regions
+            .iter()
+            .zip(&preflighted_regions)
+            .any(|((addr, data), region)| {
+                *addr != region.start || data.len() != region.size() as usize
+            })
+    {
+        return Err(Error::AddressOutOfBounds);
+    }
+
+    let total_bytes: usize = regions.iter().map(|(_, data)| data.len()).sum();
+    progress.reading(total_bytes);
+
+    let mut plans = Vec::with_capacity(regions.len());
+    let mut overall_bytes_read = 0usize;
+    for &(addr, data) in regions {
+        let read_offset = overall_bytes_read;
+        let plan = prepare_smart_region(device, addr, data, snapshot.as_deref(), |n| {
+            progress.read_progress(read_offset + n);
+        })
+        .await?;
+        overall_bytes_read += data.len();
+        plans.push(plan);
+    }
+
+    Ok(PreparedSmartWrite { device, plans })
 }
 
 /// Read (or slice from `snapshot`), plan, and validate the content-dependent
@@ -291,17 +307,17 @@ struct PreparedSmartRegion {
 /// unchanged. Only what the plan reads and changes is checked against device
 /// access restrictions, so unchanged restricted data in a region does not
 /// refuse it.
-async fn prepare_smart_region<D: FlashDevice + ?Sized, F: FnMut(usize)>(
+async fn prepare_smart_region<'data, D: FlashDevice + ?Sized, F: FnMut(usize)>(
     device: &mut D,
     addr: u32,
-    data: &[u8],
-    preflight: &Preflighted,
+    data: &'data [u8],
+    snapshot: Option<&[u8]>,
     mut on_read_progress: F,
-) -> Result<PreparedSmartRegion> {
+) -> Result<PreparedSmartRegion<'data>> {
     if data.is_empty() {
         return Ok(PreparedSmartRegion {
             addr,
-            len: 0,
+            data,
             bytes_changed: 0,
             erase_ops: Vec::new(),
             write_ranges: Vec::new(),
@@ -316,31 +332,30 @@ async fn prepare_smart_region<D: FlashDevice + ?Sized, F: FnMut(usize)>(
 
     let start = addr as usize;
     let end = start + data.len();
-    let mut current =
-        if let Some(slice) = preflight.snapshot().and_then(|full| full.get(start..end)) {
-            on_read_progress(data.len());
-            slice.to_vec()
-        } else {
-            let mut buf = vec![0u8; data.len()];
-            let mut bytes_read = 0;
-            while bytes_read < data.len() {
-                let chunk_size = core::cmp::min(READ_CHUNK_SIZE, data.len() - bytes_read);
-                device
-                    .read(
-                        addr + bytes_read as u32,
-                        &mut buf[bytes_read..bytes_read + chunk_size],
-                    )
-                    .await?;
-                bytes_read += chunk_size;
-                on_read_progress(bytes_read);
-            }
-            buf
-        };
+    let mut current = if let Some(slice) = snapshot.and_then(|full| full.get(start..end)) {
+        on_read_progress(data.len());
+        slice.to_vec()
+    } else {
+        let mut buf = vec![0u8; data.len()];
+        let mut bytes_read = 0;
+        while bytes_read < data.len() {
+            let chunk_size = core::cmp::min(READ_CHUNK_SIZE, data.len() - bytes_read);
+            device
+                .read(
+                    addr + bytes_read as u32,
+                    &mut buf[bytes_read..bytes_read + chunk_size],
+                )
+                .await?;
+            bytes_read += chunk_size;
+            on_read_progress(bytes_read);
+        }
+        buf
+    };
 
     if !need_write(&current, data) {
         return Ok(PreparedSmartRegion {
             addr,
-            len,
+            data,
             bytes_changed: 0,
             erase_ops: Vec::new(),
             write_ranges: Vec::new(),
@@ -394,20 +409,35 @@ async fn prepare_smart_region<D: FlashDevice + ?Sized, F: FnMut(usize)>(
 
     Ok(PreparedSmartRegion {
         addr,
-        len,
+        data,
         bytes_changed,
         erase_ops,
         write_ranges,
     })
 }
 
-/// Execute a previously prepared and preflighted region plan.
+impl<D: FlashDevice + ?Sized> PreparedSmartWrite<'_, '_, D> {
+    /// Execute every prepared region plan against the bound device.
+    async fn execute<P: WriteProgress>(self, progress: &mut P) -> Result<WriteStats> {
+        let mut combined_stats = WriteStats::default();
+        for plan in self.plans {
+            let stats = execute_prepared_region(self.device, plan, progress).await?;
+            combined_stats.bytes_changed += stats.bytes_changed;
+            combined_stats.erases_performed += stats.erases_performed;
+            combined_stats.bytes_erased += stats.bytes_erased;
+            combined_stats.writes_performed += stats.writes_performed;
+            combined_stats.bytes_written += stats.bytes_written;
+            combined_stats.flash_modified |= stats.flash_modified;
+        }
+        Ok(combined_stats)
+    }
+}
+
+/// Execute a single prepared region plan.
 async fn execute_prepared_region<D: FlashDevice + ?Sized, P: WriteProgress>(
     device: &mut D,
-    plan: &PreparedSmartRegion,
-    data: &[u8],
+    plan: PreparedSmartRegion<'_>,
     progress: &mut P,
-    _preflight: &Preflighted,
 ) -> Result<WriteStats> {
     let mut stats = WriteStats {
         bytes_changed: plan.bytes_changed,
@@ -418,8 +448,9 @@ async fn execute_prepared_region<D: FlashDevice + ?Sized, P: WriteProgress>(
         let bytes_to_erase: usize = plan.erase_ops.iter().map(|op| op.size as usize).sum();
         progress.erasing(plan.erase_ops.len(), bytes_to_erase);
 
+        let region_end = plan.addr + plan.data.len() as u32;
         for (i, op) in plan.erase_ops.iter().enumerate() {
-            erase_preserving(device, op, plan.addr, plan.addr + plan.len).await?;
+            erase_preserving(device, op, plan.addr, region_end).await?;
             stats.erases_performed += 1;
             stats.bytes_erased += op.size as usize;
             progress.erase_progress(i + 1, stats.bytes_erased);
@@ -442,7 +473,10 @@ async fn execute_prepared_region<D: FlashDevice + ?Sized, P: WriteProgress>(
             while offset < range_end {
                 let chunk_len = (range_end - offset).min(WRITE_CHUNK_SIZE);
                 device
-                    .write(plan.addr + offset as u32, &data[offset..offset + chunk_len])
+                    .write(
+                        plan.addr + offset as u32,
+                        &plan.data[offset..offset + chunk_len],
+                    )
                     .await?;
                 offset += chunk_len;
                 bytes_written += chunk_len;
@@ -484,12 +518,10 @@ pub async fn read_by_layout<D: FlashDevice + ?Sized>(
     Ok(())
 }
 
-/// Execute a preflighted, access-checked set of erase plans.
-async fn erase_authorized<D: FlashDevice + ?Sized>(
-    device: &mut D,
-    auth: &EraseAuthorized,
-) -> Result<()> {
-    for (region, erase_ops) in auth.plans() {
+/// Execute a preflighted, access-checked set of erase plans against its bound device.
+async fn erase_authorized<D: FlashDevice + ?Sized>(auth: EraseAuthorized<'_, D>) -> Result<()> {
+    let (device, plans) = auth.into_parts();
+    for (region, erase_ops) in &plans {
         for op in erase_ops {
             erase_preserving(device, op, region.start, region.end + 1).await?;
         }

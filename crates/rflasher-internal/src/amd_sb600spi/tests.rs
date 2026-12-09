@@ -334,42 +334,41 @@ fn fifo_and_address_limits() {
             .is_err()
     );
 
+    use rflasher_core::spi::Addr24;
+    let a = |v| Addr24::new(v).unwrap();
+
     // 3-byte address + 5 data bytes = 8 TX bytes succeeds; 6 data bytes fails.
-    let mut ok_pp = SpiCommand::write_3b(opcodes::PP, 0x100, &[0xaa; 5]);
+    let mut ok_pp = SpiCommand::write_3b(opcodes::PP, a(0x100), &[0xaa; 5]);
     Controller::execute(&mut ctrl, &mut ok_pp).unwrap();
-    let mut too_big = SpiCommand::write_3b(opcodes::PP, 0x100, &[0xaa; 6]);
+    let mut too_big = SpiCommand::write_3b(opcodes::PP, a(0x100), &[0xaa; 6]);
     assert_eq!(
         Controller::execute(&mut ctrl, &mut too_big),
         Err(CoreError::OpcodeNotSupported)
     );
 
-    // 4-byte addressing, 24-bit overflow/wraparound, and non-byte dummy cycles are refused.
+    // 4-byte addressing, 24-bit wraparound, and non-byte dummy cycles are refused.
     let mut buf = [0u8; 4];
     let mut cmd4b = SpiCommand::read_4b(opcodes::READ_4B, 0, &mut buf);
     assert_eq!(
         Controller::execute(&mut ctrl, &mut cmd4b),
         Err(CoreError::OpcodeNotSupported)
     );
-    let mut overflow = SpiCommand::read_3b(opcodes::READ, 0x0100_0000, &mut buf);
-    assert_eq!(
-        Controller::execute(&mut ctrl, &mut overflow),
-        Err(CoreError::AddressOutOfBounds)
-    );
-    let mut wrap = SpiCommand::read_3b(opcodes::READ, 0x00ff_ffff, &mut buf[..2]);
+    let mut wrap = SpiCommand::read_3b(opcodes::READ, a(0x00ff_ffff), &mut buf[..2]);
     assert_eq!(
         Controller::execute(&mut ctrl, &mut wrap),
         Err(CoreError::AddressOutOfBounds)
     );
-    let mut last_byte = SpiCommand::read_3b(opcodes::READ, 0x00ff_ffff, &mut buf[..1]);
+    let mut last_byte = SpiCommand::read_3b(opcodes::READ, a(0x00ff_ffff), &mut buf[..1]);
     Controller::execute(&mut ctrl, &mut last_byte).unwrap();
-    let mut bad_dummy = SpiCommand::read_3b(opcodes::FAST_READ, 0, &mut buf).with_dummy_cycles(4);
+    let mut bad_dummy =
+        SpiCommand::read_3b(opcodes::FAST_READ, Addr24::ZERO, &mut buf).with_dummy_cycles(4);
     assert_eq!(
         Controller::execute(&mut ctrl, &mut bad_dummy),
         Err(CoreError::OpcodeNotSupported)
     );
 
     // Byte-aligned dummy cycle goes through the FIFO as 0xFF.
-    let mut fast = SpiCommand::read_3b(opcodes::FAST_READ, 0x10, &mut buf).with_dummy_cycles(8);
+    let mut fast = SpiCommand::read_3b(opcodes::FAST_READ, a(0x10), &mut buf).with_dummy_cycles(8);
     Controller::execute(&mut ctrl, &mut fast).unwrap();
     let last = host.0.lock().unwrap().commands.last().unwrap().clone();
     assert_eq!(last.opcode, opcodes::FAST_READ);
@@ -635,17 +634,19 @@ fn rom_protect_translation_and_enforcement() {
     );
     Controller::chip_identified(&mut ctrl, &chip_4mib().chip);
     host.0.lock().unwrap().writes.clear();
+    use rflasher_core::spi::Addr24;
+    let a = |v| Addr24::new(v).unwrap();
     assert_eq!(
         Controller::execute(
             &mut ctrl,
-            &mut SpiCommand::write_3b(opcodes::PP, 0x1000, &[0x55])
+            &mut SpiCommand::write_3b(opcodes::PP, a(0x1000), &[0x55])
         ),
         Err(CoreError::RegionProtected)
     );
     assert_eq!(
         Controller::execute(
             &mut ctrl,
-            &mut SpiCommand::write_3b(opcodes::SE_20, 0x1000, &[])
+            &mut SpiCommand::write_3b(opcodes::SE_20, a(0x1000), &[])
         ),
         Err(CoreError::RegionProtected)
     );
@@ -683,7 +684,7 @@ fn rom_protect_translation_and_enforcement() {
     assert_eq!(
         Controller::execute(
             &mut ctrl,
-            &mut SpiCommand::read_3b(opcodes::READ, 0x1000, &mut [0; 4])
+            &mut SpiCommand::read_3b(opcodes::READ, a(0x1000), &mut [0; 4])
         ),
         Err(CoreError::RegionProtected)
     );
@@ -691,7 +692,7 @@ fn rom_protect_translation_and_enforcement() {
     assert_eq!(
         Controller::execute(
             &mut ctrl,
-            &mut SpiCommand::read_3b(opcodes::READ, 0x3f_ffff, &mut [0; 2])
+            &mut SpiCommand::read_3b(opcodes::READ, a(0x3f_ffff), &mut [0; 2])
         ),
         Err(CoreError::RegionProtected)
     );
@@ -711,11 +712,11 @@ fn rom_protect_translation_and_enforcement() {
     // Standard 4-byte FAST_READ and last legal byte at 0x3f_ffff (len 1) are allowed.
     let mut fast_buf = [0; 4];
     let mut fast_ok =
-        SpiCommand::read_3b(opcodes::FAST_READ, 0x10000, &mut fast_buf).with_dummy_cycles(8);
+        SpiCommand::read_3b(opcodes::FAST_READ, a(0x10000), &mut fast_buf).with_dummy_cycles(8);
     Controller::execute(&mut ctrl, &mut fast_ok).unwrap();
     Controller::execute(
         &mut ctrl,
-        &mut SpiCommand::read_3b(opcodes::READ, 0x3f_ffff, &mut [0; 1]),
+        &mut SpiCommand::read_3b(opcodes::READ, a(0x3f_ffff), &mut [0; 1]),
     )
     .unwrap();
     assert_eq!(

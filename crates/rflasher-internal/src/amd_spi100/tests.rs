@@ -122,7 +122,12 @@ fn reads_the_controller_cannot_address_are_refused_before_any_command() {
 fn partial_dummy_bytes_are_refused_before_any_command() {
     let mut controller = controller();
     let mut data = [0; 4];
-    let mut cmd = SpiCommand::read_3b(opcodes::FAST_READ, 0, &mut data).with_dummy_cycles(7);
+    let mut cmd = SpiCommand::read_3b(
+        opcodes::FAST_READ,
+        rflasher_core::spi::Addr24::ZERO,
+        &mut data,
+    )
+    .with_dummy_cycles(7);
     assert_eq!(
         Controller::execute(&mut controller, &mut cmd),
         Err(CoreError::OpcodeNotSupported)
@@ -156,12 +161,14 @@ fn sfdp_dummy_byte_is_transmitted_before_receiving_data() {
 fn fifo_limits_include_address_dummy_and_data_bytes() {
     let mut controller = controller();
     let mut data = [0; SPI100_MAX_DATA_READ];
-    let mut cmd = SpiCommand::read_3b(opcodes::RDSFDP, 0, &mut data).with_dummy_cycles(8);
+    let mut cmd = SpiCommand::read_3b(opcodes::RDSFDP, rflasher_core::spi::Addr24::ZERO, &mut data)
+        .with_dummy_cycles(8);
     Controller::execute(&mut controller, &mut cmd).unwrap();
     assert_eq!(controller.spibar.spi_commands().len(), 1);
 
     let mut data = [0; SPI100_MAX_DATA_READ + 1];
-    let mut cmd = SpiCommand::read_3b(opcodes::RDSFDP, 0, &mut data).with_dummy_cycles(8);
+    let mut cmd = SpiCommand::read_3b(opcodes::RDSFDP, rflasher_core::spi::Addr24::ZERO, &mut data)
+        .with_dummy_cycles(8);
     assert!(Controller::execute(&mut controller, &mut cmd).is_err());
 
     let data = [0xab; SPI100_MAX_DATA_WRITE];

@@ -538,7 +538,11 @@ where
         // RES2 is 0xAB followed by three zero bytes and two response bytes.
         // Never interpret a failed transfer as an identity.
         let mut id = [0; 2];
-        let mut cmd = crate::spi::SpiCommand::read_3b(crate::spi::opcodes::RES, 0, &mut id);
+        let mut cmd = crate::spi::SpiCommand::read_3b(
+            crate::spi::opcodes::RES,
+            crate::spi::Addr24::ZERO,
+            &mut id,
+        );
         match master.execute(&mut cmd).await {
             Ok(()) if id != [0, 0] && id != [0xff, 0xff] => {
                 let candidates: Vec<_> = (0..)

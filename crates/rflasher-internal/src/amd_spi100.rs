@@ -42,7 +42,11 @@ use rflasher_core::spi::{IoMode, SpiCommand, opcodes};
 const SPI100_FIFO_SIZE: usize = 71;
 const SPI_FLASH_PAGE_SIZE: usize = 256;
 const SPI_FLASH_4K_SECTOR: u32 = 4096;
+// Cap spin-poll limit under Miri so timeout tests stay fast (fake hosts ready in <128 polls).
+#[cfg(not(miri))]
 const SPI_READY_POLL_LIMIT: u32 = 600_000;
+#[cfg(miri)]
+const SPI_READY_POLL_LIMIT: u32 = 128;
 
 /// Maximum data transfer for read operations
 /// Account for up to 4 address bytes

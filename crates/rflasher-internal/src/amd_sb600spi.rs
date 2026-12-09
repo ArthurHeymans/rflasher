@@ -30,9 +30,19 @@ pub const SB600_MAX_DATA_WRITE: usize = SB600_FIFO_SIZE - ADDRESS_BYTES;
 /// Addressable limit of 3-byte SPI commands (16 MiB).
 const LIMIT_3BYTE: u32 = 16 * 1024 * 1024;
 
+// Cap spin-poll limits under Miri so timeout tests stay fast (fake hosts ready in <128 polls).
+#[cfg(not(miri))]
 const IDLE_POLL_LIMIT: u32 = 100_000;
+#[cfg(miri)]
+const IDLE_POLL_LIMIT: u32 = 128;
+#[cfg(not(miri))]
 const FIFO_RESET_POLL_LIMIT: u32 = 10_000;
+#[cfg(miri)]
+const FIFO_RESET_POLL_LIMIT: u32 = 128;
+#[cfg(not(miri))]
 const EXECUTE_POLL_LIMIT: u32 = 100_000;
+#[cfg(miri)]
+const EXECUTE_POLL_LIMIT: u32 = 128;
 
 /// AMD southbridge / FCH generations handled by `sb600spi.c`.
 ///
@@ -897,9 +907,10 @@ impl<H: HostAccess> Sb600SpiController<H> {
             return Err(CoreError::OpcodeNotSupported);
         }
         if let SpiAddress::ThreeByte(addr) = cmd.address {
+            let addr = addr.get();
             let span = u32::try_from(cmd.write_data.len().max(cmd.read_buf.len()))
                 .map_err(|_| CoreError::AddressOutOfBounds)?;
-            if addr >= LIMIT_3BYTE || addr.checked_add(span).is_none_or(|end| end > LIMIT_3BYTE) {
+            if addr.checked_add(span).is_none_or(|end| end > LIMIT_3BYTE) {
                 return Err(CoreError::AddressOutOfBounds);
             }
         }
