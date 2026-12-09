@@ -115,10 +115,11 @@ impl Ecam {
     ///
     /// # Safety
     ///
-    /// `base` must point to a valid, device-memory ECAM mapping for every bus
-    /// in `bus_start..=bus_end`. The mapping must remain valid for the
-    /// backend's lifetime, and callers must arrange any platform-specific
-    /// synchronization required for configuration writes.
+    /// `base` must be at least 4-byte aligned and point to a valid,
+    /// device-memory ECAM mapping for every bus in `bus_start..=bus_end`.
+    /// The mapping must remain valid for the backend's lifetime, and callers
+    /// must arrange any platform-specific synchronization required for
+    /// configuration writes.
     pub const unsafe fn new(base: *mut u8, segment: u16, bus_start: u8, bus_end: u8) -> Self {
         Self {
             base,
@@ -128,12 +129,12 @@ impl Ecam {
         }
     }
 
-    fn register_address(
+    fn register_ptr(
         &self,
         address: PciAddress,
         offset: u16,
         width: usize,
-    ) -> Result<usize, PciError> {
+    ) -> Result<*mut u8, PciError> {
         if address.segment() != self.segment
             || address.bus() < self.bus_start
             || address.bus() > self.bus_end
@@ -143,11 +144,14 @@ impl Ecam {
             return Err(PciError::InvalidAccess { address, offset });
         }
 
-        Ok(self.base as usize
-            + ((address.bus() - self.bus_start) as usize * 1024 * 1024)
+        let byte_offset = ((address.bus() - self.bus_start) as usize * 1024 * 1024)
             + (address.device() as usize * 32 * 1024)
             + (address.function() as usize * 4 * 1024)
-            + offset as usize)
+            + offset as usize;
+        // Use `wrapping_add` rather than `add` so firmware MMIO mappings outside
+        // Rust allocations do not violate `inbounds`, while still preserving
+        // provenance for allocation-backed test buffers under Miri.
+        Ok(self.base.wrapping_add(byte_offset))
     }
 }
 
@@ -155,34 +159,40 @@ impl PciConfigAccess for Ecam {
     type Error = PciError;
 
     fn read8(&self, address: PciAddress, offset: u16) -> Result<u8, Self::Error> {
-        let ptr = self.register_address(address, offset, 1)? as *const u8;
+        let ptr = self.register_ptr(address, offset, 1)?.cast_const();
         Ok(unsafe { core::ptr::read_volatile(ptr) })
     }
 
     fn read16(&self, address: PciAddress, offset: u16) -> Result<u16, Self::Error> {
-        let ptr = self.register_address(address, offset, 2)? as *const u16;
+        let ptr = self
+            .register_ptr(address, offset, 2)?
+            .cast::<u16>()
+            .cast_const();
         Ok(u16::from_le(unsafe { core::ptr::read_volatile(ptr) }))
     }
 
     fn read32(&self, address: PciAddress, offset: u16) -> Result<u32, Self::Error> {
-        let ptr = self.register_address(address, offset, 4)? as *const u32;
+        let ptr = self
+            .register_ptr(address, offset, 4)?
+            .cast::<u32>()
+            .cast_const();
         Ok(u32::from_le(unsafe { core::ptr::read_volatile(ptr) }))
     }
 
     fn write8(&self, address: PciAddress, offset: u16, value: u8) -> Result<(), Self::Error> {
-        let ptr = self.register_address(address, offset, 1)? as *mut u8;
+        let ptr = self.register_ptr(address, offset, 1)?;
         unsafe { core::ptr::write_volatile(ptr, value) };
         Ok(())
     }
 
     fn write16(&self, address: PciAddress, offset: u16, value: u16) -> Result<(), Self::Error> {
-        let ptr = self.register_address(address, offset, 2)? as *mut u16;
+        let ptr = self.register_ptr(address, offset, 2)?.cast::<u16>();
         unsafe { core::ptr::write_volatile(ptr, value.to_le()) };
         Ok(())
     }
 
     fn write32(&self, address: PciAddress, offset: u16, value: u32) -> Result<(), Self::Error> {
-        let ptr = self.register_address(address, offset, 4)? as *mut u32;
+        let ptr = self.register_ptr(address, offset, 4)?.cast::<u32>();
         unsafe { core::ptr::write_volatile(ptr, value.to_le()) };
         Ok(())
     }
@@ -775,8 +785,8 @@ mod tests {
     fn ecam_access_uses_segment_relative_addresses() {
         use crate::PciConfigAccess as _;
 
-        let mut memory = alloc::vec![0_u8; 1024 * 1024];
-        let ecam = unsafe { Ecam::new(memory.as_mut_ptr(), 2, 3, 3) };
+        let mut memory = alloc::vec![0_u32; 1024 * 1024 / 4];
+        let ecam = unsafe { Ecam::new(memory.as_mut_ptr().cast::<u8>(), 2, 3, 3) };
         let address = PciAddress::new(2, 3, 1, 2);
         ecam.write32(address, 0x00, 0x438d_1002).unwrap();
         ecam.write32(address, 0x10, 0x1234_5678).unwrap();

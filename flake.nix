@@ -49,6 +49,7 @@
                 ./Cargo.lock
                 ./src
                 ./crates
+                ./xtask
               ];
             };
 

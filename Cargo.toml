@@ -10,6 +10,7 @@ members = [
     "crates/rflasher-pci",
     "crates/rflasher-repl",
     "crates/rflasher-wasm",
+    "xtask",
 ]
 # Exclude WASM crate from default build (requires wasm32 target)
 default-members = [
@@ -79,6 +80,7 @@ exclude = [
     "/flake.*",
     "/rflasher.png",
     "/web",
+    "/xtask",
 ]
 
 [[bin]]
