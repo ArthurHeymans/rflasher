@@ -33,6 +33,7 @@ raiden = ["usb", "dep:futures-lite", "dep:futures-timer", "dep:zerocopy"]
 sunxi-fel = ["usb"]
 serprog = ["std", "dep:futures-lite"]
 serprog-native = ["serprog", "dep:serialport"]
+remote-bitbang = ["std"]
 
 # FTDI backends (pure-Rust ftdi-nusb MPSSE)
 ftdi = [
@@ -55,6 +56,7 @@ internal = ["std", "dep:rflasher-internal"]
 portable-programmers = [
     "std",
     "dummy",
+    "remote-bitbang",
     "ch341a",
     "ch347",
     "dediprog",

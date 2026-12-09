@@ -160,6 +160,9 @@ async fn open_spi_master_params(
         #[cfg(feature = "dummy")]
         "dummy" => Ok(ErasedSpiMaster::new(open_dummy_master(params).await?)),
 
+        #[cfg(feature = "remote-bitbang")]
+        "remote_bitbang_spi" => Ok(ErasedSpiMaster::new(open_remote_bitbang_master(params)?)),
+
         #[cfg(feature = "ch341a")]
         "ch341a" => Ok(ErasedSpiMaster::new(
             open_ch341a_master(params, choose_usb_device).await?,
@@ -357,6 +360,17 @@ async fn open_dummy_master(params: &ProgrammerParams) -> crate::Result<crate::du
     params.expect_no_options()?;
     let master = crate::dummy::DummyFlash::new_default();
     Ok(master)
+}
+
+#[cfg(feature = "remote-bitbang")]
+fn open_remote_bitbang_master(
+    params: &ProgrammerParams,
+) -> crate::Result<crate::remote_bitbang::RemoteBitbang> {
+    let address = crate::remote_bitbang::parse_options(&params.as_option_pairs())
+        .map_err(crate::Error::InvalidOptions)?;
+    crate::remote_bitbang::RemoteBitbang::connect(&address).map_err(|e| {
+        crate::Error::backend(format!("Failed to connect to pin server {address}: {e}"))
+    })
 }
 
 #[cfg(feature = "ch341a")]
