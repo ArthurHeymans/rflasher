@@ -20,7 +20,12 @@ pub(crate) fn mapped_controller() -> Spi100Controller<FakeHost> {
     }
     .unwrap();
     let data: Vec<u8> = (0..256).map(|i| (i * 17) as u8).collect();
-    controller.memory.as_ref().unwrap().set_bytes(0, &data);
+    controller
+        .memory
+        .as_ref()
+        .unwrap()
+        .region
+        .set_bytes(0, &data);
     controller.spibar.set32(regs::ROM2_ADDR_OVERRIDE, 0x14c0);
     controller.spibar.set32(regs::ADDR32_CTRL0, 1);
     controller.check_4ba();
@@ -237,6 +242,7 @@ fn flash_device_reads_use_the_checked_mapping_and_prepare_chip_mode() {
                 .memory
                 .as_ref()
                 .unwrap()
+                .region
                 .reads()
                 .iter()
                 .any(|&(_, width)| width == 8)
@@ -319,7 +325,15 @@ fn unsafe_or_unusable_mappings_keep_using_native_spi_reads() {
                 read_len: 16,
             }]
         );
-        assert!(controller.memory.as_ref().unwrap().reads().is_empty());
+        assert!(
+            controller
+                .memory
+                .as_ref()
+                .unwrap()
+                .region
+                .reads()
+                .is_empty()
+        );
     }
 }
 
@@ -338,7 +352,15 @@ fn mapped_read_errors_are_not_retried_as_spi_reads() {
     );
     let (controller, _) = device.into_parts();
     assert_eq!(controller.spibar.read8(regs::CMD_CODE), opcodes::EN4B);
-    assert!(controller.memory.as_ref().unwrap().reads().is_empty());
+    assert!(
+        controller
+            .memory
+            .as_ref()
+            .unwrap()
+            .region
+            .reads()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -352,7 +374,15 @@ fn mapped_reads_validate_bounds_and_capabilities_before_preparing_chip_mode() {
     );
     let (controller, _) = device.into_parts();
     assert!(controller.spibar.spi_commands().is_empty());
-    assert!(controller.memory.as_ref().unwrap().reads().is_empty());
+    assert!(
+        controller
+            .memory
+            .as_ref()
+            .unwrap()
+            .region
+            .reads()
+            .is_empty()
+    );
 
     let mut ctx = context();
     ctx.chip
@@ -366,7 +396,15 @@ fn mapped_reads_validate_bounds_and_capabilities_before_preparing_chip_mode() {
     );
     let (controller, _) = device.into_parts();
     assert!(controller.spibar.spi_commands().is_empty());
-    assert!(controller.memory.as_ref().unwrap().reads().is_empty());
+    assert!(
+        controller
+            .memory
+            .as_ref()
+            .unwrap()
+            .region
+            .reads()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::host::{HostAccess, MmioAccess};
 use crate::ich_regs::*;
 use rflasher_core::programmer::FlashAccess;
 
-use super::{MutationIntent, SpiMode};
+use super::MutationIntent;
 use crate::chipset::IchChipset;
 
 impl<H: HostAccess> IchSpiController<H> {
@@ -283,13 +283,15 @@ impl<H: HostAccess> IchSpiController<H> {
             });
         let bbar = self.bbar & BBAR_MASK;
         let below_bbar =
-            (self.mode != SpiMode::HardwareSequencing && bbar != 0).then(|| Restriction {
-                source: "below BBAR",
-                index: 0,
-                base: 0,
-                limit: bbar - 1,
-                read: true,
-                write: true,
+            (self.mode != super::ActiveMode::HardwareSequencing && bbar != 0).then(|| {
+                Restriction {
+                    source: "below BBAR",
+                    index: 0,
+                    base: 0,
+                    limit: bbar - 1,
+                    read: true,
+                    write: true,
+                }
             });
         // Write protection of a clearable range is lifted before the first
         // mutation. Its read protection is not: reads come first.
@@ -382,7 +384,7 @@ impl<H: HostAccess> IchSpiController<H> {
 
         // Treat the range and enable bits as one unit: a changed range must
         // never receive protection bits belonging to the old range.
-        self.change_register(addr, false, pr, u32::MAX);
+        self.change_register(addr, super::RegWidth::U32, pr, u32::MAX);
     }
 
     /// Set BBAR (BIOS Base Address Register)
@@ -395,7 +397,7 @@ impl<H: HostAccess> IchSpiController<H> {
 
         let mut bbar = self.spibar.read32(bbar_off) & !BBAR_MASK;
         bbar |= min_addr & BBAR_MASK;
-        self.change_register(bbar_off, false, bbar, BBAR_MASK);
+        self.change_register(bbar_off, super::RegWidth::U32, bbar, BBAR_MASK);
 
         self.bbar = self.spibar.read32(bbar_off) & BBAR_MASK;
         if self.bbar != (min_addr & BBAR_MASK) {

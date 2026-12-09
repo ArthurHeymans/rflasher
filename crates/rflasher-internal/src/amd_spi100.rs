@@ -199,6 +199,13 @@ fn decode_spi_speed(nibble: u8) -> SpiSpeed {
         .unwrap_or(RESERVED_SPI_SPEED)
 }
 
+/// Non-empty memory-mapped flash window paired with its byte length.
+#[cfg(any(all(feature = "std", target_os = "linux"), not(feature = "std")))]
+struct MappedWindow<M> {
+    region: M,
+    len: core::num::NonZeroUsize,
+}
+
 /// AMD SPI100 Controller
 #[cfg(any(all(feature = "std", target_os = "linux"), not(feature = "std")))]
 pub struct Spi100Controller<H: HostAccess> {
@@ -206,10 +213,8 @@ pub struct Spi100Controller<H: HostAccess> {
     host: H,
     /// Memory-mapped SPI registers
     spibar: H::MmioRegion,
-    /// Memory-mapped flash region (optional)
-    memory: Option<H::MmioRegion>,
-    /// Size of memory-mapped region
-    mapped_len: usize,
+    /// Memory-mapped flash region (optional; non-empty when present)
+    memory: Option<MappedWindow<H::MmioRegion>>,
     /// Whether 4-byte addressing memory map is disabled
     no_4ba_mmap: bool,
     /// Original alternate speed when modified during init (for restoration on drop)
@@ -254,22 +259,22 @@ impl<H: HostAccess> Spi100Controller<H> {
         // SAFETY: forwarded from caller's safety contract.
         let spibar = unsafe { host.map_mmio(spibar_addr, 256)? };
 
-        // Map the memory region if provided. A zero address is treated as no
-        // usable memory window so reads fall back to the SPI command engine.
+        // Map the memory region if provided. A zero address or zero length is
+        // treated as no usable memory window so reads fall back to the SPI
+        // command engine.
         let memory = memory_addr
-            .filter(|&addr| addr != 0 && mapped_len > 0)
-            .map(|addr| {
+            .filter(|&addr| addr != 0)
+            .and_then(|addr| core::num::NonZeroUsize::new(mapped_len).map(|len| (addr, len)))
+            .map(|(addr, len)| {
                 // SAFETY: forwarded from caller's safety contract.
-                unsafe { host.map_mmio(addr, mapped_len) }
+                unsafe { host.map_mmio(addr, len.get()) }.map(|region| MappedWindow { region, len })
             })
             .transpose()?;
-        let mapped_len = memory.as_ref().map_or(0, |_| mapped_len);
 
         let mut controller = Self {
             host,
             spibar,
             memory,
-            mapped_len,
             no_4ba_mmap: false,
             original_altspeed: None,
         };
@@ -420,13 +425,17 @@ impl<H: HostAccess> Spi100Controller<H> {
     }
 
     /// Read from memory-mapped flash
+    fn mapped_len(&self) -> usize {
+        self.memory.as_ref().map_or(0, |window| window.len.get())
+    }
+
     fn mmap_read(&self, start: usize, dst: &mut [u8]) -> Result<(), InternalError> {
         let memory = self
             .memory
             .as_ref()
             .ok_or(InternalError::Io("No memory mapping available"))?;
 
-        memory.read_aligned(start, dst, 8);
+        memory.region.read_aligned(start, dst, 8);
 
         Ok(())
     }
@@ -454,7 +463,7 @@ impl<H: HostAccess> Spi100Controller<H> {
             return Ok(());
         }
 
-        let mapped_start = chip_size as i64 - self.mapped_len as i64;
+        let mapped_start = chip_size as i64 - self.mapped_len() as i64;
         let uses_4ba_mapping = chip_size > 16 * 1024 * 1024
             && self.memory.is_some()
             && !self.no_4ba_mmap
@@ -509,7 +518,7 @@ impl<H: HostAccess> Spi100Controller<H> {
 
         // Where in the flash does the memory mapped part start?
         // Can be negative if the mapping is bigger than the chip.
-        let mapped_start = chip_size as i64 - self.mapped_len as i64;
+        let mapped_start = chip_size as i64 - self.mapped_len() as i64;
 
         let mut offset = 0;
         let mut current_start = start;

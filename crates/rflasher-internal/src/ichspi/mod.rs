@@ -318,10 +318,42 @@ impl Restriction {
     }
 }
 
+/// Resolved sequencing mode after controller initialization (`Auto` is excluded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMode {
+    HardwareSequencing,
+    SoftwareSequencing,
+}
+
+impl ActiveMode {
+    const fn to_spi_mode(self) -> SpiMode {
+        match self {
+            Self::HardwareSequencing => SpiMode::HardwareSequencing,
+            Self::SoftwareSequencing => SpiMode::SoftwareSequencing,
+        }
+    }
+}
+
+/// BIOS write-enable register location and whether this controller should clear it on drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BweControl {
+    /// Standard PCI `BIOS_CNTL` register at `config_bdf`.
+    Pci { restore: bool },
+    /// Bay Trail / Avoton / Braswell BCR inside the SBASE MMIO window.
+    SilvermontMmio { restore: bool },
+}
+
+/// Width of a journaled SPIBAR register modification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegWidth {
+    U16,
+    U32,
+}
+
 #[derive(Clone, Copy)]
 struct RegisterChange {
     offset: usize,
-    width16: bool,
+    width: RegWidth,
     before: u32,
     after: u32,
     mask: u32,
@@ -341,11 +373,8 @@ pub struct IchSpiController<H: HostAccess> {
     locked: bool,
     /// BIOS_CNTL.BWE was observed or successfully verified during enable.
     bios_writes_enabled: bool,
-    /// Bay Trail / Avoton / Braswell BCR is in the SBASE MMIO window.
-    silvermont_bcr: bool,
-    /// Restore Silvermont BCR.WPD if this controller enabled it.
-    restore_bcr_wpd: bool,
-    restore_pci_bwe: bool,
+    /// Where BIOS write enable lives and whether to clear it on drop.
+    bwe_control: BweControl,
     changes: [Option<RegisterChange>; 12],
     change_count: usize,
     /// Whether software sequencing is locked (DLOCK.SSEQ_LOCKDN on PCH100+)
@@ -354,10 +383,8 @@ pub struct IchSpiController<H: HostAccess> {
     dlock: u32,
     /// Flash descriptor valid
     desc_valid: bool,
-    /// Requested operating mode (from user)
-    requested_mode: SpiMode,
-    /// Actual operating mode (after validation)
-    mode: SpiMode,
+    /// Resolved operating mode (never `Auto` after init)
+    mode: ActiveMode,
     /// Software sequencing registers (ICH9+)
     swseq: SwseqRegs,
     /// ICH7 software sequencing registers
@@ -378,24 +405,27 @@ pub struct IchSpiController<H: HostAccess> {
 
 impl<H: HostAccess> Drop for IchSpiController<H> {
     fn drop(&mut self) {
-        if self.restore_pci_bwe {
-            let bdf = self.config_bdf;
-            match self.host.read8(bdf, PCI_REG_BIOS_CNTL as u16) {
-                Ok(value) => {
-                    if let Err(e) =
-                        self.host
-                            .write8(bdf, PCI_REG_BIOS_CNTL as u16, value & !BIOS_CNTL_BWE)
-                    {
-                        log::warn!("Failed to restore BIOS_CNTL.BWE: {}", e);
+        match self.bwe_control {
+            BweControl::Pci { restore: true } => {
+                let bdf = self.config_bdf;
+                match self.host.read8(bdf, PCI_REG_BIOS_CNTL as u16) {
+                    Ok(value) => {
+                        if let Err(e) =
+                            self.host
+                                .write8(bdf, PCI_REG_BIOS_CNTL as u16, value & !BIOS_CNTL_BWE)
+                        {
+                            log::warn!("Failed to restore BIOS_CNTL.BWE: {}", e);
+                        }
                     }
+                    Err(e) => log::warn!("Failed to read BIOS_CNTL for restore: {}", e),
                 }
-                Err(e) => log::warn!("Failed to read BIOS_CNTL for restore: {}", e),
             }
-        }
-        if self.restore_bcr_wpd {
-            let bcr = self.spibar.read32(SILVERMONT_REG_BCR);
-            self.spibar
-                .write32(SILVERMONT_REG_BCR, bcr & !u32::from(BIOS_CNTL_BWE));
+            BweControl::SilvermontMmio { restore: true } => {
+                let bcr = self.spibar.read32(SILVERMONT_REG_BCR);
+                self.spibar
+                    .write32(SILVERMONT_REG_BCR, bcr & !u32::from(BIOS_CNTL_BWE));
+            }
+            BweControl::Pci { restore: false } | BweControl::SilvermontMmio { restore: false } => {}
         }
         self.restore_registers();
     }
@@ -490,6 +520,12 @@ impl<H: HostAccess> IchSpiController<H> {
             opmenu: ICH7_REG_OPMENU,
         };
 
+        let bwe_control = if uses_silvermont_sbase(chipset) {
+            BweControl::SilvermontMmio { restore: false }
+        } else {
+            BweControl::Pci { restore: false }
+        };
+
         let mut controller = Self {
             host,
             spibar,
@@ -497,16 +533,13 @@ impl<H: HostAccess> IchSpiController<H> {
             config_bdf,
             locked: false,
             bios_writes_enabled: false,
-            silvermont_bcr: uses_silvermont_sbase(chipset),
-            restore_bcr_wpd: false,
-            restore_pci_bwe: false,
+            bwe_control,
             changes: [None; 12],
             change_count: 0,
             swseq_locked: false,
             dlock: 0,
             desc_valid: false,
-            requested_mode: mode,
-            mode: SpiMode::Auto, // Will be determined during init
+            mode: ActiveMode::SoftwareSequencing,
             swseq,
             ich7_swseq,
             hwseq,
@@ -519,7 +552,7 @@ impl<H: HostAccess> IchSpiController<H> {
         // Do not alter controller configuration while a cycle is active.
         controller.wait_configuration_idle()?;
         // Initialize the controller. Drop also unwinds a partially failed init.
-        controller.init()?;
+        controller.init(mode)?;
 
         Ok(controller)
     }
@@ -542,11 +575,10 @@ impl<H: HostAccess> IchSpiController<H> {
         }
     }
 
-    fn change_register(&mut self, offset: usize, width16: bool, value: u32, mask: u32) {
-        let before = if width16 {
-            u32::from(self.spibar.read16(offset))
-        } else {
-            self.spibar.read32(offset)
+    fn change_register(&mut self, offset: usize, width: RegWidth, value: u32, mask: u32) {
+        let before = match width {
+            RegWidth::U16 => u32::from(self.spibar.read16(offset)),
+            RegWidth::U32 => self.spibar.read32(offset),
         };
         let after = (before & !mask) | (value & mask);
         if before == after {
@@ -558,16 +590,15 @@ impl<H: HostAccess> IchSpiController<H> {
         }
         self.changes[self.change_count] = Some(RegisterChange {
             offset,
-            width16,
+            width,
             before,
             after,
             mask,
         });
         self.change_count += 1;
-        if width16 {
-            self.spibar.write16(offset, after as u16);
-        } else {
-            self.spibar.write32(offset, after);
+        match width {
+            RegWidth::U16 => self.spibar.write16(offset, after as u16),
+            RegWidth::U32 => self.spibar.write32(offset, after),
         }
     }
 
@@ -655,12 +686,9 @@ impl<H: HostAccess> IchSpiController<H> {
             );
             return false;
         }
-        let read = || {
-            if change.width16 {
-                u32::from(self.spibar.read16(change.offset))
-            } else {
-                self.spibar.read32(change.offset)
-            }
+        let read = || match change.width {
+            RegWidth::U16 => u32::from(self.spibar.read16(change.offset)),
+            RegWidth::U32 => self.spibar.read32(change.offset),
         };
         let current = read();
         let changed = (change.before ^ change.after) & change.mask;
@@ -675,10 +703,9 @@ impl<H: HostAccess> IchSpiController<H> {
         if restored == current {
             return true;
         }
-        if change.width16 {
-            self.spibar.write16(change.offset, restored as u16);
-        } else {
-            self.spibar.write32(change.offset, restored);
+        match change.width {
+            RegWidth::U16 => self.spibar.write16(change.offset, restored as u16),
+            RegWidth::U32 => self.spibar.write32(change.offset, restored),
         }
         if (read() ^ restored) & change.mask != 0 {
             log::error!("SPI register {:#x} restore failed", change.offset);
@@ -688,9 +715,9 @@ impl<H: HostAccess> IchSpiController<H> {
     }
 
     /// Initialize the SPI controller
-    fn init(&mut self) -> Result<(), InternalError> {
+    fn init(&mut self, requested: SpiMode) -> Result<(), InternalError> {
         if self.generation.is_ich9_compatible() {
-            self.init_ich9()
+            self.init_ich9(requested)
         } else if self.generation == IchChipset::Ich7 {
             self.init_ich7()
         } else {
@@ -751,14 +778,14 @@ impl<H: HostAccess> IchSpiController<H> {
         }
 
         // ICH7 only supports swseq
-        self.mode = SpiMode::SoftwareSequencing;
+        self.mode = ActiveMode::SoftwareSequencing;
         log::info!("Using swseq mode on ICH7 (hwseq not supported)");
 
         Ok(())
     }
 
     /// Initialize ICH9+ SPI controller (including PCH100+)
-    fn init_ich9(&mut self) -> Result<(), InternalError> {
+    fn init_ich9(&mut self, requested: SpiMode) -> Result<(), InternalError> {
         // Read HSFS
         let hsfs = self.spibar.read16(ICH9_REG_HSFS);
         log::debug!("HSFS: {:#06x}", hsfs);
@@ -843,7 +870,7 @@ impl<H: HostAccess> IchSpiController<H> {
         }
 
         // Determine operating mode
-        self.determine_mode()?;
+        self.determine_mode(requested)?;
 
         Ok(())
     }
@@ -854,84 +881,73 @@ impl<H: HostAccess> IchSpiController<H> {
     /// - ICH7 only supports swseq (no hwseq)
     /// - PCH100+ may have swseq locked (DLOCK.SSEQ_LOCKDN)
     /// - hwseq requires a valid flash descriptor
-    fn determine_mode(&mut self) -> Result<(), InternalError> {
-        let requested = self.requested_mode;
-
-        // First, validate user's explicit request
-        if requested == SpiMode::HardwareSequencing {
-            // Check if hwseq is supported
-            if !self.generation.supports_hwseq() {
-                log::error!(
-                    "Hardware sequencing requested but not supported on {} (ICH7/ICH8 only support swseq)",
-                    self.generation
-                );
-                return Err(InternalError::NotSupported(
-                    "Hardware sequencing not available on ICH7/ICH8",
-                ));
-            }
-            if !self.desc_valid {
-                log::error!("Hardware sequencing requested but flash descriptor is not valid");
-                return Err(InternalError::InvalidDescriptor);
-            }
-        } else if requested == SpiMode::SoftwareSequencing {
-            // Check if swseq is available
-            if self.swseq_locked {
-                log::error!(
-                    "Software sequencing requested but locked on {} (DLOCK.SSEQ_LOCKDN=1)",
-                    self.generation
-                );
-                return Err(InternalError::NotSupported(
-                    "Software sequencing is locked (DLOCK.SSEQ_LOCKDN=1)",
-                ));
-            }
-        }
-
-        // Now determine effective mode for Auto
-        let effective_mode = if requested != SpiMode::Auto {
-            requested
-        } else {
-            // Auto mode selection logic
-            if !self.generation.supports_hwseq() {
-                // ICH7/ICH8: swseq only
-                log::debug!("Using swseq ({} has no hwseq support)", self.generation);
-                SpiMode::SoftwareSequencing
-            } else if self.swseq_locked {
-                // swseq locked, must use hwseq
-                log::info!("Using hwseq because swseq is locked (DLOCK.SSEQ_LOCKDN=1)");
-                if !self.desc_valid {
-                    return Err(InternalError::InvalidDescriptor);
-                }
-                SpiMode::HardwareSequencing
-            } else if self.locked && self.missing_opcodes() {
-                // Important opcodes missing, use hwseq
-                log::info!("Enabling hwseq because some important opcode is locked");
-                if !self.desc_valid {
-                    return Err(InternalError::InvalidDescriptor);
-                }
-                SpiMode::HardwareSequencing
-            } else if self.generation.defaults_to_hwseq() {
-                // PCH100+ defaults to hwseq
-                log::debug!("Enabling hwseq by default for {} series", self.generation);
-                if self.desc_valid {
-                    SpiMode::HardwareSequencing
-                } else {
-                    // No valid descriptor, fall back to swseq if not locked
-                    log::warn!(
-                        "Flash descriptor not valid, falling back to swseq on {}",
+    fn determine_mode(&mut self, requested: SpiMode) -> Result<(), InternalError> {
+        let effective_mode = match requested {
+            SpiMode::HardwareSequencing => {
+                if !self.generation.supports_hwseq() {
+                    log::error!(
+                        "Hardware sequencing requested but not supported on {} (ICH7/ICH8 only support swseq)",
                         self.generation
                     );
-                    SpiMode::SoftwareSequencing
+                    return Err(InternalError::NotSupported(
+                        "Hardware sequencing not available on ICH7/ICH8",
+                    ));
                 }
-            } else {
-                // ICH9-style chipsets: prefer swseq
-                SpiMode::SoftwareSequencing
+                if !self.desc_valid {
+                    log::error!("Hardware sequencing requested but flash descriptor is not valid");
+                    return Err(InternalError::InvalidDescriptor);
+                }
+                ActiveMode::HardwareSequencing
+            }
+            SpiMode::SoftwareSequencing => {
+                if self.swseq_locked {
+                    log::error!(
+                        "Software sequencing requested but locked on {} (DLOCK.SSEQ_LOCKDN=1)",
+                        self.generation
+                    );
+                    return Err(InternalError::NotSupported(
+                        "Software sequencing is locked (DLOCK.SSEQ_LOCKDN=1)",
+                    ));
+                }
+                ActiveMode::SoftwareSequencing
+            }
+            SpiMode::Auto => {
+                if !self.generation.supports_hwseq() {
+                    log::debug!("Using swseq ({} has no hwseq support)", self.generation);
+                    ActiveMode::SoftwareSequencing
+                } else if self.swseq_locked {
+                    log::info!("Using hwseq because swseq is locked (DLOCK.SSEQ_LOCKDN=1)");
+                    if !self.desc_valid {
+                        return Err(InternalError::InvalidDescriptor);
+                    }
+                    ActiveMode::HardwareSequencing
+                } else if self.locked && self.missing_opcodes() {
+                    log::info!("Enabling hwseq because some important opcode is locked");
+                    if !self.desc_valid {
+                        return Err(InternalError::InvalidDescriptor);
+                    }
+                    ActiveMode::HardwareSequencing
+                } else if self.generation.defaults_to_hwseq() {
+                    log::debug!("Enabling hwseq by default for {} series", self.generation);
+                    if self.desc_valid {
+                        ActiveMode::HardwareSequencing
+                    } else {
+                        log::warn!(
+                            "Flash descriptor not valid, falling back to swseq on {}",
+                            self.generation
+                        );
+                        ActiveMode::SoftwareSequencing
+                    }
+                } else {
+                    ActiveMode::SoftwareSequencing
+                }
             }
         };
 
         self.mode = effective_mode;
         log::info!(
             "Using {} mode on {} (requested: {})",
-            self.mode,
+            self.mode.to_spi_mode(),
             self.generation,
             requested
         );
@@ -943,70 +959,78 @@ impl<H: HostAccess> IchSpiController<H> {
     /// Enable BIOS write access via BIOS_CNTL register
     pub fn enable_bios_write(&mut self) -> Result<(), InternalError> {
         self.bios_writes_enabled = false;
-        if self.silvermont_bcr {
-            let bcr = self.spibar.read32(SILVERMONT_REG_BCR);
-            if bcr & u32::from(BIOS_CNTL_BLE) != 0 {
-                log::warn!("BIOS Lock Enable is set - writes may trigger SMI");
-            }
-            // Match the PCI path: try to clear SMM_BWP and verify only BWE.
-            let wanted = (bcr | u32::from(BIOS_CNTL_BWE)) & !u32::from(BIOS_CNTL_SMM_BWP);
-            let current = if wanted != bcr {
-                if bcr & u32::from(BIOS_CNTL_BWE) == 0 {
-                    // Failed verification must also clean up an attempted enable.
-                    self.restore_bcr_wpd = true;
+        match &mut self.bwe_control {
+            BweControl::SilvermontMmio { restore } => {
+                let bcr = self.spibar.read32(SILVERMONT_REG_BCR);
+                if bcr & u32::from(BIOS_CNTL_BLE) != 0 {
+                    log::warn!("BIOS Lock Enable is set - writes may trigger SMI");
                 }
-                self.spibar.write32(SILVERMONT_REG_BCR, wanted);
-                self.spibar.read32(SILVERMONT_REG_BCR)
-            } else {
-                bcr
-            };
-            if current & u32::from(BIOS_CNTL_SMM_BWP) != 0 {
-                log::warn!("SMM BIOS Write Protect is set - BIOS region writes may be rejected");
+                // Match the PCI path: try to clear SMM_BWP and verify only BWE.
+                let wanted = (bcr | u32::from(BIOS_CNTL_BWE)) & !u32::from(BIOS_CNTL_SMM_BWP);
+                let current = if wanted != bcr {
+                    if bcr & u32::from(BIOS_CNTL_BWE) == 0 {
+                        // Failed verification must also clean up an attempted enable.
+                        *restore = true;
+                    }
+                    self.spibar.write32(SILVERMONT_REG_BCR, wanted);
+                    self.spibar.read32(SILVERMONT_REG_BCR)
+                } else {
+                    bcr
+                };
+                if current & u32::from(BIOS_CNTL_SMM_BWP) != 0 {
+                    log::warn!(
+                        "SMM BIOS Write Protect is set - BIOS region writes may be rejected"
+                    );
+                }
+                if current & u32::from(BIOS_CNTL_BWE) == 0 {
+                    return Err(InternalError::ChipsetEnable("Cannot enable BIOS writes"));
+                }
+                self.bios_writes_enabled = true;
+                return Ok(());
             }
-            if current & u32::from(BIOS_CNTL_BWE) == 0 {
-                return Err(InternalError::ChipsetEnable("Cannot enable BIOS writes"));
+            BweControl::Pci { restore } => {
+                let lpc_bdf = self.config_bdf;
+                let bios_cntl = self.host.read8(lpc_bdf, PCI_REG_BIOS_CNTL as u16)?;
+
+                log::debug!("BIOS_CNTL: {:#04x}", bios_cntl);
+
+                // Check if BIOS Lock Enable is set
+                if bios_cntl & BIOS_CNTL_BLE != 0 {
+                    log::warn!("BIOS Lock Enable (BLE) is set - writes may trigger SMI");
+                }
+
+                // Like flashprog, try to clear SMM_BWP (EISS on PCH100+) while
+                // setting BWE. Only BWE decides success: firmware may leave SMM_BWP
+                // writable, and if it stays set the controller rejects the cycles.
+                let wanted = (bios_cntl | BIOS_CNTL_BWE) & !BIOS_CNTL_SMM_BWP;
+                let current = if wanted != bios_cntl {
+                    if bios_cntl & BIOS_CNTL_BWE == 0 {
+                        *restore = true;
+                    }
+                    self.host
+                        .write8(lpc_bdf, PCI_REG_BIOS_CNTL as u16, wanted)?;
+                    self.host.read8(lpc_bdf, PCI_REG_BIOS_CNTL as u16)?
+                } else {
+                    bios_cntl
+                };
+
+                if current & BIOS_CNTL_SMM_BWP != 0 {
+                    log::warn!(
+                        "SMM BIOS Write Protect is set - BIOS region writes may be rejected"
+                    );
+                }
+
+                if current & BIOS_CNTL_BWE == 0 {
+                    log::error!("Failed to enable BIOS Write Enable");
+                    return Err(InternalError::ChipsetEnable("Cannot enable BIOS writes"));
+                }
+
+                if bios_cntl & BIOS_CNTL_BWE == 0 {
+                    log::info!("BIOS Write Enable activated");
+                } else {
+                    log::debug!("BIOS Write Enable already active");
+                }
             }
-            self.bios_writes_enabled = true;
-            return Ok(());
-        }
-        let lpc_bdf = self.config_bdf;
-        let bios_cntl = self.host.read8(lpc_bdf, PCI_REG_BIOS_CNTL as u16)?;
-
-        log::debug!("BIOS_CNTL: {:#04x}", bios_cntl);
-
-        // Check if BIOS Lock Enable is set
-        if bios_cntl & BIOS_CNTL_BLE != 0 {
-            log::warn!("BIOS Lock Enable (BLE) is set - writes may trigger SMI");
-        }
-
-        // Like flashprog, try to clear SMM_BWP (EISS on PCH100+) while
-        // setting BWE. Only BWE decides success: firmware may leave SMM_BWP
-        // writable, and if it stays set the controller rejects the cycles.
-        let wanted = (bios_cntl | BIOS_CNTL_BWE) & !BIOS_CNTL_SMM_BWP;
-        let current = if wanted != bios_cntl {
-            if bios_cntl & BIOS_CNTL_BWE == 0 {
-                self.restore_pci_bwe = true;
-            }
-            self.host
-                .write8(lpc_bdf, PCI_REG_BIOS_CNTL as u16, wanted)?;
-            self.host.read8(lpc_bdf, PCI_REG_BIOS_CNTL as u16)?
-        } else {
-            bios_cntl
-        };
-
-        if current & BIOS_CNTL_SMM_BWP != 0 {
-            log::warn!("SMM BIOS Write Protect is set - BIOS region writes may be rejected");
-        }
-
-        if current & BIOS_CNTL_BWE == 0 {
-            log::error!("Failed to enable BIOS Write Enable");
-            return Err(InternalError::ChipsetEnable("Cannot enable BIOS writes"));
-        }
-
-        if bios_cntl & BIOS_CNTL_BWE == 0 {
-            log::info!("BIOS Write Enable activated");
-        } else {
-            log::debug!("BIOS Write Enable already active");
         }
 
         self.bios_writes_enabled = true;
@@ -1015,7 +1039,7 @@ impl<H: HostAccess> IchSpiController<H> {
 
     /// Get the current operating mode
     pub fn mode(&self) -> SpiMode {
-        self.mode
+        self.mode.to_spi_mode()
     }
 
     /// Check if the controller is locked (HSFS.FLOCKDN)
@@ -1064,34 +1088,34 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
     }
 
     fn controller_read(&mut self, addr: u32, buf: &mut [u8], _chip_size: usize) -> CoreResult<()> {
-        let result = if self.mode == SpiMode::HardwareSequencing {
-            self.hwseq_read(addr, buf)
-        } else if self.generation == IchChipset::Ich7 {
-            self.ich7_swseq_read(addr, buf)
-        } else {
-            self.swseq_read(addr, buf)
+        let result = match self.mode {
+            ActiveMode::HardwareSequencing => self.hwseq_read(addr, buf),
+            ActiveMode::SoftwareSequencing if self.generation == IchChipset::Ich7 => {
+                self.ich7_swseq_read(addr, buf)
+            }
+            ActiveMode::SoftwareSequencing => self.swseq_read(addr, buf),
         };
         result.map_err(InternalError::to_core_error)
     }
 
     fn controller_write(&mut self, addr: u32, data: &[u8]) -> CoreResult<()> {
-        let result = if self.mode == SpiMode::HardwareSequencing {
-            self.hwseq_write(addr, data)
-        } else if self.generation == IchChipset::Ich7 {
-            self.ich7_swseq_write(addr, data)
-        } else {
-            self.swseq_write(addr, data)
+        let result = match self.mode {
+            ActiveMode::HardwareSequencing => self.hwseq_write(addr, data),
+            ActiveMode::SoftwareSequencing if self.generation == IchChipset::Ich7 => {
+                self.ich7_swseq_write(addr, data)
+            }
+            ActiveMode::SoftwareSequencing => self.swseq_write(addr, data),
         };
         result.map_err(InternalError::to_core_error)
     }
 
     fn controller_erase(&mut self, addr: u32, len: u32) -> CoreResult<()> {
-        let result = if self.mode == SpiMode::HardwareSequencing {
-            self.hwseq_erase(addr, len)
-        } else if self.generation == IchChipset::Ich7 {
-            self.ich7_swseq_erase(addr, len)
-        } else {
-            self.swseq_erase(addr, len)
+        let result = match self.mode {
+            ActiveMode::HardwareSequencing => self.hwseq_erase(addr, len),
+            ActiveMode::SoftwareSequencing if self.generation == IchChipset::Ich7 => {
+                self.ich7_swseq_erase(addr, len)
+            }
+            ActiveMode::SoftwareSequencing => self.swseq_erase(addr, len),
         };
         result.map_err(InternalError::to_core_error)
     }
@@ -1101,23 +1125,21 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
     }
 
     fn physical_flash_size(&self) -> Result<Option<u32>, InternalError> {
-        if self.mode == SpiMode::HardwareSequencing {
-            self.descriptor_flash_size()
-        } else {
-            Ok(None)
+        match self.mode {
+            ActiveMode::HardwareSequencing => self.descriptor_flash_size(),
+            ActiveMode::SoftwareSequencing => Ok(None),
         }
     }
 
     fn erase_block_size(&self, flash_size: u32) -> Result<Option<u32>, InternalError> {
-        if self.mode == SpiMode::HardwareSequencing {
-            self.hwseq_erase_geometry(flash_size).map(Some)
-        } else {
-            Ok(None)
+        match self.mode {
+            ActiveMode::HardwareSequencing => self.hwseq_erase_geometry(flash_size).map(Some),
+            ActiveMode::SoftwareSequencing => Ok(None),
         }
     }
 
     fn spi_mode(&self) -> SpiMode {
-        self.mode
+        self.mode.to_spi_mode()
     }
 
     fn features(&self) -> SpiFeatures {
@@ -1138,7 +1160,7 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
         use rflasher_core::spi::{IoMode, SpiAddress};
 
         // SpiMaster requires software sequencing mode
-        if self.mode == SpiMode::HardwareSequencing {
+        if self.mode == ActiveMode::HardwareSequencing {
             log::warn!(
                 "SpiMaster::execute() called in hwseq mode - this mode doesn't support raw SPI commands"
             );
@@ -1232,7 +1254,7 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
 
     fn probe_opcode(&self, opcode: u8) -> bool {
         // In hwseq mode, no raw opcodes are available
-        if self.mode == SpiMode::HardwareSequencing {
+        if self.mode == ActiveMode::HardwareSequencing {
             return false;
         }
 
