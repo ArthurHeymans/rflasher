@@ -150,7 +150,7 @@ mod tests {
         async fn execute(&mut self, cmd: &mut SpiCommand<'_>) -> CoreResult<()> {
             match cmd.opcode {
                 opcodes::READ => {
-                    let addr = cmd.address.unwrap_or(0) as usize;
+                    let addr = cmd.address_value().unwrap_or(0) as usize;
                     let len = cmd.read_buf.len();
                     cmd.read_buf.copy_from_slice(&self.data[addr..addr + len]);
                     self.bytes_read += len;

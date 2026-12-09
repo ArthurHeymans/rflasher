@@ -307,7 +307,7 @@ impl rflasher_core::programmer::SpiMaster for FailPostEraseRead {
     ) -> rflasher_core::Result<()> {
         {
             let mut trace = self.trace.lock().unwrap();
-            trace.commands.push((cmd.opcode, cmd.address));
+            trace.commands.push((cmd.opcode, cmd.address_value()));
             // An addressed read after the erase is the device's verification,
             // not the neighbor reads before the erase or its status polls.
             if self.erased

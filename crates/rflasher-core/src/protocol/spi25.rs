@@ -18,7 +18,7 @@
 
 use crate::error::{Error, Result};
 use crate::programmer::{SpiFeatures, SpiMaster};
-use crate::spi::{AddressWidth, IoMode, SpiCommand, opcodes};
+use crate::spi::{IoMode, SpiAddress, SpiCommand, opcodes};
 
 // Timing constants for SPI flash operations.
 //
@@ -75,10 +75,10 @@ pub enum CommandAddressing {
 }
 
 impl CommandAddressing {
-    fn address_width(self) -> AddressWidth {
+    fn spi_address(self, addr: u32) -> SpiAddress {
         match self {
-            Self::ThreeByte | Self::ExtendedAddressRegister(_) => AddressWidth::ThreeByte,
-            Self::FourByte => AddressWidth::FourByte,
+            Self::ThreeByte | Self::ExtendedAddressRegister(_) => SpiAddress::ThreeByte(addr),
+            Self::FourByte => SpiAddress::FourByte(addr),
         }
     }
 
@@ -188,8 +188,7 @@ pub async fn read_unique_id<M: SpiMaster + ?Sized>(
     let mut id = [0u8; 8];
     let mut cmd = SpiCommand {
         opcode: opcodes::RDUID,
-        address: None,
-        address_width: AddressWidth::None,
+        address: SpiAddress::None,
         io_mode: IoMode::Single,
         dummy_cycles: 32, // RDUID uses 4 dummy bytes before the ID
         write_data: &[],
@@ -419,8 +418,7 @@ pub async fn program_page_with_addressing<M: SpiMaster + ?Sized>(
 
     let mut cmd = SpiCommand {
         opcode,
-        address: Some(cmd_addr),
-        address_width: addressing.address_width(),
+        address: addressing.spi_address(cmd_addr),
         io_mode: IoMode::Single,
         dummy_cycles: 0,
         write_data: data,
@@ -583,8 +581,7 @@ pub async fn erase_block<M: SpiMaster + ?Sized>(
 
     let mut cmd = SpiCommand {
         opcode,
-        address: Some(cmd_addr),
-        address_width: addressing.address_width(),
+        address: addressing.spi_address(cmd_addr),
         io_mode: IoMode::Single,
         dummy_cycles: 0,
         write_data: &[],
@@ -752,8 +749,7 @@ pub async fn read_sfdp<M: SpiMaster + ?Sized>(
         let chunk = &mut buf[offset..offset + chunk_len];
         let mut cmd = SpiCommand {
             opcode: opcodes::RDSFDP,
-            address: Some(addr + offset as u32),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(addr + offset as u32),
             io_mode: crate::spi::IoMode::Single,
             dummy_cycles: 8, // SFDP requires 8 dummy cycles
             write_data: &[],
@@ -811,8 +807,7 @@ async fn read_multi_io<M: SpiMaster + ?Sized>(
 
         let mut cmd = SpiCommand {
             opcode,
-            address: Some(cmd_addr),
-            address_width: addressing.address_width(),
+            address: addressing.spi_address(cmd_addr),
             io_mode,
             dummy_cycles,
             write_data: &[],
@@ -1134,8 +1129,7 @@ pub async fn enter_qpi_mode<M: SpiMaster + ?Sized>(master: &mut M, opcode: u8) -
 pub async fn exit_qpi_mode<M: SpiMaster + ?Sized>(master: &mut M, opcode: u8) -> Result<()> {
     let mut cmd = SpiCommand {
         opcode,
-        address: None,
-        address_width: AddressWidth::None,
+        address: SpiAddress::None,
         io_mode: IoMode::Qpi,
         dummy_cycles: 0,
         write_data: &[],
@@ -1313,7 +1307,7 @@ mod extended_address_tests {
         }
         async fn execute(&mut self, cmd: &mut SpiCommand<'_>) -> Result<()> {
             self.0
-                .push((cmd.opcode, cmd.address, cmd.write_data.to_vec()));
+                .push((cmd.opcode, cmd.address_value(), cmd.write_data.to_vec()));
             Ok(())
         }
         async fn delay_us(&mut self, _: u32) {}

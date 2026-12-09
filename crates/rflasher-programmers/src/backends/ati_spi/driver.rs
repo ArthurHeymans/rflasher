@@ -20,7 +20,7 @@ use super::ids::{AtiSpiType, find_ati_spi_device};
 use super::ownership::DeviceClaim;
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
 use rflasher_core::programmer::{SpiFeatures, SpiMaster};
-use rflasher_core::spi::{AddressWidth, SpiCommand, check_io_mode_supported};
+use rflasher_core::spi::{SpiAddress, SpiCommand, check_io_mode_supported};
 use rflasher_pci::PciConfigAccess;
 
 use core::marker::PhantomData;
@@ -83,14 +83,11 @@ fn prepare_command(cmd: &SpiCommand<'_>) -> CoreResult<PreparedCommand> {
     check_io_mode_supported(cmd.io_mode, SpiFeatures::empty())?;
     // The command register has room for an opcode and only three address bytes.
     // In particular, a fourth address byte cannot be shifted out in read mode.
-    if cmd.address_width == AddressWidth::FourByte {
-        return Err(CoreError::OpcodeNotSupported);
-    }
-    match (cmd.address_width, cmd.address) {
-        (AddressWidth::None, None) => {}
-        (AddressWidth::ThreeByte, Some(address)) if address <= 0xff_ffff => {}
-        (AddressWidth::ThreeByte, Some(_)) => return Err(CoreError::AddressOutOfBounds),
-        _ => return Err(CoreError::SpiTransferFailed),
+    match cmd.address {
+        SpiAddress::None => {}
+        SpiAddress::ThreeByte(address) if address <= 0xff_ffff => {}
+        SpiAddress::ThreeByte(_) => return Err(CoreError::AddressOutOfBounds),
+        SpiAddress::FourByte(_) => return Err(CoreError::OpcodeNotSupported),
     }
     if !cmd.dummy_cycles.is_multiple_of(8)
         || cmd.write_data.len() > SPI_TRANSFER_SIZE
@@ -106,10 +103,7 @@ fn prepare_command(cmd: &SpiCommand<'_>) -> CoreResult<PreparedCommand> {
         // Read them along with the response and discard the leading bytes.
         let mut header = [0; 4];
         header[0] = cmd.opcode;
-        let address_bytes = cmd.address_width.bytes() as usize;
-        if let Some(address) = cmd.address {
-            cmd.address_width.encode(address, &mut header[1..]);
-        }
+        let address_bytes = cmd.address.encode(&mut header[1..]);
         Ok(PreparedCommand {
             write: header[..1 + address_bytes].to_vec(),
             receive_len: dummy_bytes + cmd.read_buf.len(),
@@ -792,9 +786,6 @@ mod tests {
         let mut duplex = SpiCommand::read_reg(0x9f, &mut buf[..8]);
         duplex.write_data = &[1];
         assert!(prepare_command(&duplex).is_err());
-        let mut missing_address = SpiCommand::simple(3);
-        missing_address.address_width = AddressWidth::ThreeByte;
-        assert!(prepare_command(&missing_address).is_err());
 
         let prepared = prepare_command(&SpiCommand::write_3b(2, 0x123456, &[0xa5; 256])).unwrap();
         assert_eq!(&prepared.write[..4], &[2, 0x12, 0x34, 0x56]);

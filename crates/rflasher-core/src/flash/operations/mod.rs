@@ -19,7 +19,9 @@ pub use erase_plan::{plan_optimal_erase, plan_optimal_erase_region};
 #[cfg(feature = "std")]
 pub(crate) use probe::select_probed_chip;
 #[cfg(feature = "std")]
-pub use probe::{ProbeOptions, ProbeResult, probe_detailed, probe_with_options};
+pub use probe::{
+    ProbeOptions, ProbeResult, ProbeSource, SfdpCrossCheck, probe_detailed, probe_with_options,
+};
 #[cfg(feature = "alloc")]
 pub use progress::{NoProgress, WriteProgress};
 pub use spi_ops::{check_erased_range, read, select_erase_block, spi_program, spi_read, write};

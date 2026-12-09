@@ -5,7 +5,6 @@ use crate::error::InternalError;
 use crate::host::{HostAccess, MmioAccess};
 use crate::ich_regs::*;
 
-use super::SpiMode;
 use crate::chipset::IchChipset;
 use rflasher_core::programmer::FlashAccess;
 
@@ -799,7 +798,7 @@ impl<H: HostAccess> IchSpiController<H> {
         addr: u32,
         len: u32,
     ) -> Result<(), InternalError> {
-        if self.mode == SpiMode::HardwareSequencing {
+        if self.mode == super::ActiveMode::HardwareSequencing {
             return Err(InternalError::NotSupported(
                 "Hardware sequencing erases by address",
             ));

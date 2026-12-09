@@ -8,7 +8,7 @@ mod command;
 mod io_mode;
 pub mod opcodes;
 
-pub use address::AddressWidth;
+pub use address::{AddressWidth, SpiAddress};
 pub use command::SpiCommand;
 pub use io_mode::{IoMode, check_io_mode_supported};
 pub use opcodes::*;

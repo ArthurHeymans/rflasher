@@ -14,8 +14,9 @@ use crate::file_dialog::{load_file_dialog, save_file_dialog};
 use crate::form::{Field, ProgrammerForm, borrow_pairs, int_error, is_web_transport, speed_label};
 use crate::programmer::{Programmer, open_programmer};
 use crate::state::{
-    AsyncMessage, ChipInfo, ConnectionState, LogLevel, OperationState, ProgressUpdate,
-    SharedProgress, SharedState, SharedStateRef, StatusLog, WritePhase, yield_to_browser,
+    AsyncMessage, ChipInfo, ConnectedSession, ConnectionState, LogLevel, OperationState,
+    ProgressUpdate, SharedProgress, SharedState, SharedStateRef, StatusLog, WritePhase,
+    yield_to_browser,
 };
 
 // =============================================================================
@@ -26,10 +27,8 @@ use crate::state::{
 pub struct RflasherApp {
     /// Shared state with async tasks
     shared: SharedStateRef,
-    /// Current connection state (UI view)
+    /// Current connection state (owns detected chip and active operation when connected)
     connection: ConnectionState,
-    /// Operation state (what we're currently doing)
-    operation: OperationState,
     /// Status messages
     status: StatusLog,
     /// File data for read/write operations
@@ -40,8 +39,6 @@ pub struct RflasherApp {
     form: ProgrammerForm,
     /// Chip database
     chip_db: ChipDatabase,
-    /// Detected chip info
-    chip_info: Option<ChipInfo>,
     /// egui context for requesting repaints
     ctx: Option<egui::Context>,
     /// Explicit chip/profile selection; empty means automatic resolution.
@@ -65,13 +62,11 @@ impl Default for RflasherApp {
         Self {
             shared: Rc::new(RefCell::new(SharedState::default())),
             connection: ConnectionState::Disconnected,
-            operation: OperationState::Idle,
             status: StatusLog::default(),
             file_buffer: None,
             programmers,
             form,
             chip_db: ChipDatabase::new(),
-            chip_info: None,
             ctx: None,
             selected_chip: String::new(),
             override_sfdp: false,
@@ -87,16 +82,41 @@ impl RflasherApp {
         Self::default()
     }
 
+    fn session(&self) -> Option<&ConnectedSession> {
+        match &self.connection {
+            ConnectionState::Connected(session) => Some(session),
+            ConnectionState::Disconnected
+            | ConnectionState::Connecting
+            | ConnectionState::Disconnecting => None,
+        }
+    }
+
+    fn session_mut(&mut self) -> Option<&mut ConnectedSession> {
+        match &mut self.connection {
+            ConnectionState::Connected(session) => Some(session),
+            ConnectionState::Disconnected
+            | ConnectionState::Connecting
+            | ConnectionState::Disconnecting => None,
+        }
+    }
+
+    fn set_operation(&mut self, operation: OperationState) {
+        if let Some(session) = self.session_mut() {
+            session.operation = operation;
+        }
+    }
+
     fn is_busy(&self) -> bool {
-        !matches!(self.operation, OperationState::Idle)
+        self.session()
+            .is_some_and(|s| !matches!(s.operation, OperationState::Idle))
     }
 
     fn is_connected(&self) -> bool {
-        matches!(self.connection, ConnectionState::Connected { .. })
+        self.session().is_some()
     }
 
     fn chip_detected(&self) -> bool {
-        self.chip_info.is_some()
+        self.session().is_some_and(|s| s.chip_info.is_some())
     }
 
     /// Catalog entry for the programmer currently selected in the form.
@@ -123,9 +143,8 @@ impl RflasherApp {
                     self.status.log(level, text);
                 }
                 AsyncMessage::Connected { programmer_name } => {
-                    self.connection = ConnectionState::Connected {
-                        programmer_name: programmer_name.clone(),
-                    };
+                    self.connection =
+                        ConnectionState::Connected(ConnectedSession::new(programmer_name.clone()));
                     self.status
                         .success(format!("Connected to {}", programmer_name));
                 }
@@ -139,121 +158,129 @@ impl RflasherApp {
                     }
                 }
                 AsyncMessage::ProbeComplete(result) => {
-                    self.operation = OperationState::Idle;
+                    let from_database = result.is_from_database();
+                    let mismatch_count = result.mismatches().len();
                     let chip_name = result.chip.name.clone();
                     let size = result.chip.total_size;
-                    self.chip_info = Some(ChipInfo {
-                        chip: result.chip,
-                        size,
-                        from_database: result.from_database,
-                    });
-                    let source = if result.from_database {
-                        "database"
-                    } else {
-                        "SFDP"
-                    };
+                    if let Some(session) = self.session_mut() {
+                        session.operation = OperationState::Idle;
+                        session.chip_info = Some(ChipInfo {
+                            chip: result.chip,
+                            size,
+                            from_database,
+                        });
+                    }
+                    let source = if from_database { "database" } else { "SFDP" };
                     self.status.success(format!(
                         "Detected: {} ({} KB) [from {}]",
                         chip_name,
                         size / 1024,
                         source
                     ));
-                    if !result.mismatches.is_empty() {
+                    if mismatch_count > 0 {
                         self.status.warn(format!(
                             "{} mismatch(es) between SFDP and database",
-                            result.mismatches.len()
+                            mismatch_count
                         ));
                     }
                 }
                 AsyncMessage::ProbeFailed(err) => {
-                    self.operation = OperationState::Idle;
-                    self.chip_info = None;
+                    if let Some(session) = self.session_mut() {
+                        session.operation = OperationState::Idle;
+                        session.chip_info = None;
+                    }
                     self.status.error(format!("Probe failed: {}", err));
                 }
                 AsyncMessage::ReadComplete(data) => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     let size = data.len();
                     self.file_buffer = Some(data);
                     self.status.success(format!("Read {} bytes", size));
                 }
                 AsyncMessage::ReadFailed(err) => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.error(format!("Read failed: {}", err));
                 }
                 AsyncMessage::WriteComplete(stats) => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.success(format!(
                         "Write complete: {} bytes written, {} erases",
                         stats.bytes_written, stats.erases_performed
                     ));
                 }
                 AsyncMessage::WriteFailed(err) => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.error(format!("Write failed: {}", err));
                 }
                 AsyncMessage::EraseComplete => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.success("Erase complete");
                 }
                 AsyncMessage::EraseFailed(err) => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.error(format!("Erase failed: {}", err));
                 }
                 AsyncMessage::VerifyComplete => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.success("Verification passed");
                 }
                 AsyncMessage::VerifyFailed(err) => {
-                    self.operation = OperationState::Idle;
+                    self.set_operation(OperationState::Idle);
                     self.status.error(format!("Verify failed: {}", err));
                 }
-                AsyncMessage::Progress(update) => match update {
-                    ProgressUpdate::Reading { done, total } => {
-                        self.operation = OperationState::Reading {
-                            bytes_done: done,
-                            bytes_total: total,
-                        };
-                    }
-                    ProgressUpdate::Erasing { done, total } => {
-                        if let OperationState::Writing { bytes_total, .. } = &self.operation {
-                            self.operation = OperationState::Writing {
-                                bytes_done: done,
-                                bytes_total: *bytes_total,
-                                phase: WritePhase::Erasing,
-                            };
-                        } else {
-                            self.operation = OperationState::Erasing {
-                                bytes_done: done,
-                                bytes_total: total,
-                            };
+                AsyncMessage::Progress(update) => {
+                    if let Some(session) = self.session_mut() {
+                        match update {
+                            ProgressUpdate::Reading { done, total } => {
+                                session.operation = OperationState::Reading {
+                                    bytes_done: done,
+                                    bytes_total: total,
+                                };
+                            }
+                            ProgressUpdate::Erasing { done, total } => {
+                                if let OperationState::Writing { bytes_total, .. } =
+                                    &session.operation
+                                {
+                                    session.operation = OperationState::Writing {
+                                        bytes_done: done,
+                                        bytes_total: *bytes_total,
+                                        phase: WritePhase::Erasing,
+                                    };
+                                } else {
+                                    session.operation = OperationState::Erasing {
+                                        bytes_done: done,
+                                        bytes_total: total,
+                                    };
+                                }
+                            }
+                            ProgressUpdate::Writing { done, total } => {
+                                if let OperationState::Writing { bytes_total, .. } =
+                                    &session.operation
+                                {
+                                    session.operation = OperationState::Writing {
+                                        bytes_done: done,
+                                        bytes_total: *bytes_total,
+                                        phase: WritePhase::Writing,
+                                    };
+                                } else {
+                                    session.operation = OperationState::Writing {
+                                        bytes_done: done,
+                                        bytes_total: total,
+                                        phase: WritePhase::Writing,
+                                    };
+                                }
+                            }
+                            ProgressUpdate::Verifying { done, total } => {
+                                session.operation = OperationState::Verifying {
+                                    bytes_done: done,
+                                    bytes_total: total,
+                                };
+                            }
                         }
                     }
-                    ProgressUpdate::Writing { done, total } => {
-                        if let OperationState::Writing { bytes_total, .. } = &self.operation {
-                            self.operation = OperationState::Writing {
-                                bytes_done: done,
-                                bytes_total: *bytes_total,
-                                phase: WritePhase::Writing,
-                            };
-                        } else {
-                            self.operation = OperationState::Writing {
-                                bytes_done: done,
-                                bytes_total: total,
-                                phase: WritePhase::Writing,
-                            };
-                        }
-                    }
-                    ProgressUpdate::Verifying { done, total } => {
-                        self.operation = OperationState::Verifying {
-                            bytes_done: done,
-                            bytes_total: total,
-                        };
-                    }
-                },
+                }
                 AsyncMessage::Disconnected => {
                     self.connection = ConnectionState::Disconnected;
-                    self.operation = OperationState::Idle;
-                    self.chip_info = None;
                     self.status.info("Disconnected");
                 }
             }
@@ -284,19 +311,21 @@ impl RflasherApp {
             .info(format!("Requesting {name} device via {picker}..."));
 
         wasm_bindgen_futures::spawn_local(async move {
-            shared.borrow_mut().busy = true;
+            if !shared.borrow_mut().begin_connect() {
+                return;
+            }
 
-            let message = match open_programmer(name, &borrow_pairs(&options)).await {
-                Ok((programmer, programmer_name)) => {
-                    shared.borrow_mut().programmer = Some(programmer);
-                    AsyncMessage::Connected { programmer_name }
-                }
-                Err(e) => AsyncMessage::ConnectionFailed(e),
+            let (programmer, message) = match open_programmer(name, &borrow_pairs(&options)).await {
+                Ok((programmer, programmer_name)) => (
+                    Some(programmer),
+                    AsyncMessage::Connected { programmer_name },
+                ),
+                Err(e) => (None, AsyncMessage::ConnectionFailed(e)),
             };
 
             let mut state = shared.borrow_mut();
+            state.finish_connect(programmer);
             state.messages.push(message);
-            state.busy = false;
             drop(state);
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -305,12 +334,16 @@ impl RflasherApp {
     }
 
     fn spawn_disconnect(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let shared = self.shared.clone();
 
-        // Take the programmer out of shared state
-        let programmer = shared.borrow_mut().programmer.take();
+        // Take the idle programmer out of shared state
+        let programmer = shared.borrow_mut().disconnect();
 
         if let Some(programmer) = programmer {
+            self.connection = ConnectionState::Disconnecting;
             let ctx = self.ctx.clone();
 
             wasm_bindgen_futures::spawn_local(async move {
@@ -349,7 +382,6 @@ impl RflasherApp {
             });
         } else {
             self.connection = ConnectionState::Disconnected;
-            self.chip_info = None;
         }
     }
 
@@ -359,15 +391,14 @@ impl RflasherApp {
         let chip_db = self.chip_db.clone();
         let selected_chip = self.selected_chip.clone();
         let force = self.override_sfdp;
-        self.chip_info = None;
-
-        self.operation = OperationState::Probing;
+        if let Some(session) = self.session_mut() {
+            session.chip_info = None;
+            session.operation = OperationState::Probing;
+        }
         self.status.info("Probing chip...");
 
         wasm_bindgen_futures::spawn_local(async move {
-            shared.borrow_mut().busy = true;
-
-            let programmer = shared.borrow_mut().programmer.take();
+            let programmer = shared.borrow_mut().take_idle();
 
             if let Some(programmer) = programmer {
                 use rflasher_core::flash::{ProbeOptions, probe_with_options};
@@ -392,7 +423,7 @@ impl RflasherApp {
                     }
                 }
 
-                shared.borrow_mut().programmer = Some(master);
+                shared.borrow_mut().return_idle(master);
             } else {
                 shared
                     .borrow_mut()
@@ -400,7 +431,6 @@ impl RflasherApp {
                     .push(AsyncMessage::ProbeFailed("Not connected".to_string()));
             }
 
-            shared.borrow_mut().busy = false;
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -408,26 +438,24 @@ impl RflasherApp {
     }
 
     fn spawn_read(&mut self) {
-        let Some(ref chip_info) = self.chip_info else {
+        let Some(chip_info) = self.session().and_then(|s| s.chip_info.clone()) else {
             self.status.error("No chip detected");
             return;
         };
 
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
-        let chip = chip_info.chip.clone();
+        let chip = chip_info.chip;
         let size = chip_info.size as usize;
 
-        self.operation = OperationState::Reading {
+        self.set_operation(OperationState::Reading {
             bytes_done: 0,
             bytes_total: size,
-        };
+        });
         self.status.info(format!("Reading {} bytes...", size));
 
         wasm_bindgen_futures::spawn_local(async move {
-            shared.borrow_mut().busy = true;
-
-            let programmer = shared.borrow_mut().programmer.take();
+            let programmer = shared.borrow_mut().take_idle();
 
             if let Some(programmer) = programmer {
                 let ctx_flash = FlashContext::new(chip);
@@ -493,7 +521,7 @@ impl RflasherApp {
                     }
                 }
 
-                shared.borrow_mut().programmer = Some(device.into_parts().0);
+                shared.borrow_mut().return_idle(device.into_parts().0);
             } else {
                 shared
                     .borrow_mut()
@@ -501,7 +529,6 @@ impl RflasherApp {
                     .push(AsyncMessage::ReadFailed("Not connected".to_string()));
             }
 
-            shared.borrow_mut().busy = false;
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -509,7 +536,7 @@ impl RflasherApp {
     }
 
     fn spawn_write(&mut self) {
-        let Some(ref chip_info) = self.chip_info else {
+        let Some(chip_info) = self.session().and_then(|s| s.chip_info.clone()) else {
             self.status.error("No chip detected");
             return;
         };
@@ -531,22 +558,20 @@ impl RflasherApp {
 
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
-        let chip = chip_info.chip.clone();
+        let chip = chip_info.chip;
         let data = data.clone();
         let allow_dangerous = self.allow_dangerous;
         self.allow_dangerous = false;
 
-        self.operation = OperationState::Writing {
+        self.set_operation(OperationState::Writing {
             bytes_done: 0,
             bytes_total: chip_size,
             phase: WritePhase::Reading,
-        };
+        });
         self.status.info(format!("Writing {} bytes...", chip_size));
 
         wasm_bindgen_futures::spawn_local(async move {
-            shared.borrow_mut().busy = true;
-
-            let programmer = shared.borrow_mut().programmer.take();
+            let programmer = shared.borrow_mut().take_idle();
 
             if let Some(programmer) = programmer {
                 let ctx_flash = FlashContext::new(chip);
@@ -575,7 +600,7 @@ impl RflasherApp {
                     }
                 }
 
-                shared.borrow_mut().programmer = Some(device.into_parts().0);
+                shared.borrow_mut().return_idle(device.into_parts().0);
             } else {
                 shared
                     .borrow_mut()
@@ -583,7 +608,6 @@ impl RflasherApp {
                     .push(AsyncMessage::WriteFailed("Not connected".to_string()));
             }
 
-            shared.borrow_mut().busy = false;
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -591,28 +615,26 @@ impl RflasherApp {
     }
 
     fn spawn_erase(&mut self) {
-        let Some(ref chip_info) = self.chip_info else {
+        let Some(chip_info) = self.session().and_then(|s| s.chip_info.clone()) else {
             self.status.error("No chip detected");
             return;
         };
 
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
-        let chip = chip_info.chip.clone();
+        let chip = chip_info.chip;
         let size = chip_info.size;
         let allow_dangerous = self.allow_dangerous;
         self.allow_dangerous = false;
 
-        self.operation = OperationState::Erasing {
+        self.set_operation(OperationState::Erasing {
             bytes_done: 0,
             bytes_total: size as usize,
-        };
+        });
         self.status.info("Erasing chip...");
 
         wasm_bindgen_futures::spawn_local(async move {
-            shared.borrow_mut().busy = true;
-
-            let programmer = shared.borrow_mut().programmer.take();
+            let programmer = shared.borrow_mut().take_idle();
 
             if let Some(programmer) = programmer {
                 let ctx_flash = FlashContext::new(chip);
@@ -640,7 +662,7 @@ impl RflasherApp {
                     }
                 }
 
-                shared.borrow_mut().programmer = Some(device.into_parts().0);
+                shared.borrow_mut().return_idle(device.into_parts().0);
             } else {
                 shared
                     .borrow_mut()
@@ -648,7 +670,6 @@ impl RflasherApp {
                     .push(AsyncMessage::EraseFailed("Not connected".to_string()));
             }
 
-            shared.borrow_mut().busy = false;
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -656,7 +677,7 @@ impl RflasherApp {
     }
 
     fn spawn_verify(&mut self) {
-        let Some(ref chip_info) = self.chip_info else {
+        let Some(chip_info) = self.session().and_then(|s| s.chip_info.clone()) else {
             self.status.error("No chip detected");
             return;
         };
@@ -678,19 +699,17 @@ impl RflasherApp {
 
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
-        let chip = chip_info.chip.clone();
+        let chip = chip_info.chip;
         let data = data.clone();
 
-        self.operation = OperationState::Verifying {
+        self.set_operation(OperationState::Verifying {
             bytes_done: 0,
             bytes_total: chip_size,
-        };
+        });
         self.status.info("Verifying...");
 
         wasm_bindgen_futures::spawn_local(async move {
-            shared.borrow_mut().busy = true;
-
-            let programmer = shared.borrow_mut().programmer.take();
+            let programmer = shared.borrow_mut().take_idle();
 
             if let Some(programmer) = programmer {
                 let ctx_flash = FlashContext::new(chip);
@@ -770,7 +789,7 @@ impl RflasherApp {
                     }
                 }
 
-                shared.borrow_mut().programmer = Some(device.into_parts().0);
+                shared.borrow_mut().return_idle(device.into_parts().0);
             } else {
                 shared
                     .borrow_mut()
@@ -778,7 +797,6 @@ impl RflasherApp {
                     .push(AsyncMessage::VerifyFailed("Not connected".to_string()));
             }
 
-            shared.borrow_mut().busy = false;
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -948,7 +966,12 @@ impl eframe::App for RflasherApp {
         self.process_messages();
 
         // Request repaint while operations are in progress
-        if self.is_busy() || matches!(self.connection, ConnectionState::Connecting) {
+        if self.is_busy()
+            || matches!(
+                self.connection,
+                ConnectionState::Connecting | ConnectionState::Disconnecting
+            )
+        {
             ctx.request_repaint();
         }
 
@@ -1073,17 +1096,27 @@ impl RflasherApp {
                     ui.label("Connecting...");
                 });
             }
-            ConnectionState::Connected { programmer_name } => {
+            ConnectionState::Connected(session) => {
+                let busy = !matches!(session.operation, OperationState::Idle);
                 ui.colored_label(egui::Color32::GREEN, "Connected");
-                ui.label(format!("Programmer: {}", programmer_name));
-                if let Some(ref info) = self.chip_info {
+                ui.label(format!("Programmer: {}", session.programmer_name));
+                if let Some(ref info) = session.chip_info {
                     ui.label(format!("Chip: {}", info.chip.name));
                     ui.label(format!("Size: {} KB", info.size / 1024));
                 }
                 ui.add_space(5.0);
-                if ui.button("Disconnect").clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Disconnect"))
+                    .clicked()
+                {
                     self.spawn_disconnect();
                 }
+            }
+            ConnectionState::Disconnecting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Disconnecting...");
+                });
             }
         }
     }
@@ -1119,8 +1152,10 @@ impl RflasherApp {
                 &mut self.override_sfdp,
                 "Override contradictory SFDP geometry (unsafe)",
             );
-            if before != (self.selected_chip.clone(), self.override_sfdp) {
-                self.chip_info = None;
+            if before != (self.selected_chip.clone(), self.override_sfdp)
+                && let Some(session) = self.session_mut()
+            {
+                session.chip_info = None;
             }
             if ui.button("Probe Chip").clicked() {
                 self.spawn_probe();
@@ -1159,7 +1194,11 @@ impl RflasherApp {
         );
 
         // Progress display
-        match &self.operation {
+        let operation = self
+            .session()
+            .map(|s| &s.operation)
+            .unwrap_or(&OperationState::Idle);
+        match operation {
             OperationState::Reading {
                 bytes_done,
                 bytes_total,

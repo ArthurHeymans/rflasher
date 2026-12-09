@@ -8,7 +8,7 @@ use crate::chip::{Features, Unlock};
 use crate::error::{EraseFailure, Error, Result};
 use crate::programmer::SpiMaster;
 use crate::protocol;
-use crate::spi::{AddressWidth, IoMode, SpiCommand};
+use crate::spi::{IoMode, SpiAddress, SpiCommand};
 use crate::wp::{RegisterWriteEnable, StatusWriteMethods};
 
 /// Enable opcode for the temporary status writes in this module.
@@ -75,8 +75,7 @@ async fn sector_protection<M: SpiMaster + ?Sized>(
     master
         .execute(&mut SpiCommand {
             opcode,
-            address: Some(addr),
-            address_width: AddressWidth::ThreeByte,
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::Single,
             dummy_cycles: 0,
             write_data: &[],

@@ -11,16 +11,13 @@ fn test_controller() -> IchSpiController<FakeHost> {
         config_bdf: PciAddress::new(0, 0, 0x1f, 0),
         locked: false,
         bios_writes_enabled: false,
-        silvermont_bcr: false,
-        restore_bcr_wpd: false,
-        restore_pci_bwe: false,
+        bwe_control: BweControl::Pci { restore: false },
         changes: [None; 12],
         change_count: 0,
         swseq_locked: false,
         dlock: 0,
         desc_valid: false,
-        requested_mode: SpiMode::HardwareSequencing,
-        mode: SpiMode::HardwareSequencing,
+        mode: ActiveMode::HardwareSequencing,
         swseq: SwseqRegs {
             ssfsc: PCH100_REG_SSFSC,
             preop: PCH100_REG_PREOP,
@@ -58,7 +55,7 @@ fn init_read_and_drop_restores_menu_and_protection() {
     mmio.set32(PCH100_REG_PREOP, 0x1234);
     mmio.set32(PCH100_REG_FPR0, 0x8000_0001);
     c.wait_configuration_idle().unwrap();
-    c.init().unwrap();
+    c.init(SpiMode::HardwareSequencing).unwrap();
     c.hwseq_read(0, &mut [0; 4]).unwrap();
     drop(c);
     assert_eq!(mmio.read16(PCH100_REG_PREOP), 0x1234);
@@ -68,11 +65,10 @@ fn init_read_and_drop_restores_menu_and_protection() {
 #[test]
 fn init_failure_restores_configuration_in_reverse() {
     let mut c = test_controller();
-    c.requested_mode = SpiMode::HardwareSequencing; // descriptor invalid
     let mmio = c.spibar.clone();
     mmio.set32(PCH100_REG_PREOP, 0x1234);
     mmio.set32(PCH100_REG_FPR0, 0x8000_0001);
-    assert!(c.init().is_err());
+    assert!(c.init(SpiMode::HardwareSequencing).is_err());
     drop(c);
     assert_eq!(mmio.read16(PCH100_REG_PREOP), 0x1234);
     let writes = mmio.writes();
@@ -118,7 +114,7 @@ fn restore_skips_locked_or_busy_controller() {
         let mut c = test_controller();
         let mmio = c.spibar.clone();
         mmio.set32(PCH100_REG_PREOP, 0x1234);
-        c.change_register(PCH100_REG_PREOP, true, 0x5678, 0xffff);
+        c.change_register(PCH100_REG_PREOP, RegWidth::U16, 0x5678, 0xffff);
         if busy {
             mmio.set32(PCH100_REG_SSFSC, SSFS_SCIP);
         } else {
@@ -134,7 +130,11 @@ fn drop_clears_owned_write_enable_even_when_busy() {
     for silvermont in [false, true] {
         for busy in [0, 1, 2] {
             let mut c = test_controller();
-            c.silvermont_bcr = silvermont;
+            c.bwe_control = if silvermont {
+                BweControl::SilvermontMmio { restore: false }
+            } else {
+                BweControl::Pci { restore: false }
+            };
             c.host.enable_write8_readback();
             let host = c.host.clone();
             let mmio = c.spibar.clone();
@@ -142,7 +142,7 @@ fn drop_clears_owned_write_enable_even_when_busy() {
             host.set_config32(bdf, PCI_REG_BIOS_CNTL as u16 & !3, 0);
             mmio.set32(SILVERMONT_REG_BCR, 0);
             mmio.set32(PCH100_REG_PREOP, 0x1234);
-            c.change_register(PCH100_REG_PREOP, true, 0x5678, 0xffff);
+            c.change_register(PCH100_REG_PREOP, RegWidth::U16, 0x5678, 0xffff);
             c.enable_bios_write().unwrap();
             if busy == 1 {
                 mmio.set32(PCH100_REG_SSFSC, SSFS_SCIP | SSFS_FDONE | SSFS_FCERR);
@@ -186,7 +186,7 @@ fn drop_clears_owned_write_enable_even_when_busy() {
 fn swseq_address_limits_and_erase_geometry() {
     for ich7 in [false, true] {
         let mut c = test_controller();
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         c.generation = if ich7 {
             IchChipset::Ich7
         } else {
@@ -240,7 +240,7 @@ fn swseq_address_limits_and_erase_geometry() {
 fn chip_specific_erase_still_uses_raw_command() {
     for ich7 in [false, true] {
         let mut c = test_controller();
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         c.generation = if ich7 {
             IchChipset::Ich7
         } else {
@@ -264,7 +264,7 @@ fn chip_specific_erase_still_uses_raw_command() {
 fn erase_blocks_use_the_callers_geometry() {
     for ich7 in [false, true] {
         let mut c = test_controller();
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         c.generation = if ich7 {
             IchChipset::Ich7
         } else {
@@ -297,7 +297,7 @@ fn erase_blocks_use_the_callers_geometry() {
         assert!(!host.writes().is_empty());
         assert!(!mmio.writes().is_empty());
 
-        c.mode = SpiMode::HardwareSequencing;
+        c.mode = ActiveMode::HardwareSequencing;
         assert!(c.swseq_erase_blocks(JEDEC_SE, 4096, 0, 4096).is_err());
     }
 }
@@ -313,7 +313,7 @@ fn erase_blocks_preflight_the_entire_protected_range() {
         for protected in [0x10000, 0x11000] {
             let mut c = test_controller();
             c.generation = generation;
-            c.mode = SpiMode::SoftwareSequencing;
+            c.mode = ActiveMode::SoftwareSequencing;
             c.locked = true;
             c.opcodes = Some(Opcodes::default());
             let index = c.find_opcode_index(JEDEC_SE).unwrap();
@@ -342,7 +342,7 @@ fn erase_blocks_require_status_polling_before_any_cycle() {
         for missing in [false, true] {
             let mut c = test_controller();
             c.generation = generation;
-            c.mode = SpiMode::SoftwareSequencing;
+            c.mode = ActiveMode::SoftwareSequencing;
             c.opcodes = Some(Opcodes::default());
             c.host.enable_write8_readback();
             c.host
@@ -366,7 +366,7 @@ fn erase_blocks_complete_each_block_and_leave_neighbors_untouched() {
     for (opcode, size) in [(JEDEC_SE, 4096), (JEDEC_BE_52, 32768), (JEDEC_BE_D8, 65536)] {
         let mut c = test_controller();
         c.generation = IchChipset::Ich9;
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         c.opcodes = Some(Opcodes::default());
         // Model a menu containing the caller's erase opcode.
         let index = c.find_opcode_index(JEDEC_SE).unwrap();
@@ -459,7 +459,7 @@ fn locked_menu_refuses_missing_preop_and_bad_framing() {
     for ich7 in [false, true] {
         let mut c = test_controller();
         c.locked = true;
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         c.generation = if ich7 {
             IchChipset::Ich7
         } else {
@@ -501,7 +501,7 @@ fn locked_menu_identification_reads_and_ambiguous_opcode() {
     for ich7 in [false, true] {
         let mut c = test_controller();
         c.locked = true;
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         c.generation = if ich7 {
             IchChipset::Ich7
         } else {
@@ -653,9 +653,9 @@ fn full_journal_never_makes_untracked_changes() {
     let mut c = test_controller();
     let mmio = c.spibar.clone();
     for i in 0..c.changes.len() {
-        c.change_register(0x200 + i * 4, false, 1, u32::MAX);
+        c.change_register(0x200 + i * 4, RegWidth::U32, 1, u32::MAX);
     }
-    c.change_register(0x300, false, 1, u32::MAX);
+    c.change_register(0x300, RegWidth::U32, 1, u32::MAX);
     assert_eq!(mmio.read32(0x300), 0);
     drop(c);
     for i in 0..12 {
@@ -703,7 +703,7 @@ fn descriptor_densities_and_controller_limits() {
 #[test]
 fn swseq_writes_use_the_preop_sent_before_them() {
     let mut controller = test_controller();
-    controller.mode = SpiMode::SoftwareSequencing;
+    controller.mode = ActiveMode::SoftwareSequencing;
     controller.opcodes = Some(Opcodes::default());
     assert!(controller.probe_opcode(JEDEC_WREN));
     assert!(controller.probe_opcode(JEDEC_EWSR));
@@ -902,7 +902,7 @@ fn access_checks_follow_each_restriction_and_its_polarity() {
     // Software sequencing cannot reach below BBAR.
     c.bbar = 0x10000;
     assert_eq!(read(&c, 0xffff, 1), Ok(())); // hardware sequencing
-    c.mode = SpiMode::SoftwareSequencing;
+    c.mode = ActiveMode::SoftwareSequencing;
     assert_eq!(read(&c, 0xffff, 1), Err(CoreError::RegionProtected));
     assert_eq!(modify(&c, 0xf000, 0x1000), Err(CoreError::RegionProtected));
     assert_eq!(modify(&c, 0x10000, 0x1000), Ok(()));
@@ -938,7 +938,7 @@ fn unlocked_ranges_are_cleared_at_the_first_mutation_and_restored() {
         |c: &IchSpiController<FakeHost>, access, addr| Controller::check_access(c, access, addr, 1);
     let ranges = PCH100_REG_FPR0..PCH100_REG_FPR0 + 6 * 4;
     c.wait_configuration_idle().unwrap();
-    c.init().unwrap();
+    c.init(SpiMode::HardwareSequencing).unwrap();
     // Opening, reading and probing leave the ranges alone...
     c.hwseq_read(0, &mut [0; 4]).unwrap();
     assert!(!c.probe_opcode(JEDEC_READ));
@@ -1072,7 +1072,11 @@ fn failed_write_enable_restores_cleared_ranges_at_once() {
     let bwe = u32::from(BIOS_CNTL_BWE);
     for (silvermont, protected) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut c, ranges) = clearable_ranges_controller();
-        c.silvermont_bcr = silvermont;
+        c.bwe_control = if silvermont {
+            BweControl::SilvermontMmio { restore: false }
+        } else {
+            BweControl::Pci { restore: false }
+        };
         let initial = if protected {
             u32::from(BIOS_CNTL_SMM_BWP)
         } else {
@@ -1101,7 +1105,11 @@ fn failed_write_enable_restores_cleared_ranges_at_once() {
 fn a_failed_clear_refuses_the_mutation_and_undoes_the_others() {
     for silvermont in [false, true] {
         let mut c = test_controller();
-        c.silvermont_bcr = silvermont;
+        c.bwe_control = if silvermont {
+            BweControl::SilvermontMmio { restore: false }
+        } else {
+            BweControl::Pci { restore: false }
+        };
         c.host.enable_write8_readback();
         c.host
             .set_config32(c.config_bdf, PCI_REG_BIOS_CNTL as u16, 0);
@@ -1269,7 +1277,7 @@ fn swseq_menu() -> Opcodes {
 /// writes enableable.
 fn swseq_controller(flash: Vec<u8>) -> IchSpiController<FakeHost> {
     let mut c = test_controller();
-    c.mode = SpiMode::SoftwareSequencing;
+    c.mode = ActiveMode::SoftwareSequencing;
     c.host.enable_write8_readback();
     c.host
         .set_config32(c.config_bdf, PCI_REG_BIOS_CNTL as u16, 0);
@@ -1966,7 +1974,7 @@ fn silvermont_device_scope_includes_braswell() {
 #[test]
 fn silvermont_bcr_enable_and_restore() {
     let mut controller = test_controller();
-    controller.silvermont_bcr = true;
+    controller.bwe_control = BweControl::SilvermontMmio { restore: false };
     let mmio = controller.spibar.clone();
     mmio.set32(0xfc, 0x1234_5604);
     controller.enable_bios_write().unwrap();
@@ -1985,7 +1993,7 @@ fn silvermont_bcr_enable_and_restore() {
 #[test]
 fn silvermont_bcr_existing_enable_and_access_failures() {
     let mut controller = test_controller();
-    controller.silvermont_bcr = true;
+    controller.bwe_control = BweControl::SilvermontMmio { restore: false };
     let mmio = controller.spibar.clone();
     mmio.set32(0xfc, 1);
     controller.enable_bios_write().unwrap();
@@ -1995,7 +2003,7 @@ fn silvermont_bcr_existing_enable_and_access_failures() {
     for sticky in [false, true] {
         for already_enabled in [false, true] {
             let mut controller = test_controller();
-            controller.silvermont_bcr = true;
+            controller.bwe_control = BweControl::SilvermontMmio { restore: false };
             let mmio = controller.spibar.clone();
             let smm_bwp = u32::from(BIOS_CNTL_SMM_BWP);
             let bwe = u32::from(BIOS_CNTL_BWE);
@@ -2024,7 +2032,7 @@ fn silvermont_bcr_existing_enable_and_access_failures() {
     }
 
     let mut controller = test_controller();
-    controller.silvermont_bcr = true;
+    controller.bwe_control = BweControl::SilvermontMmio { restore: false };
     controller.spibar.block_write32(0xfc);
     let mmio = controller.spibar.clone();
     assert!(matches!(
@@ -2113,7 +2121,7 @@ fn swseq_read_refuses_fast_read_fallback_without_read_opcode() {
         if ich7 {
             c.generation = IchChipset::Ich7;
         }
-        c.mode = SpiMode::SoftwareSequencing;
+        c.mode = ActiveMode::SoftwareSequencing;
         let mut opcodes = Opcodes::default();
         let read_idx = opcodes
             .opcode

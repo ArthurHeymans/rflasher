@@ -21,4 +21,9 @@ log.workspace = true
 
 [dev-dependencies]
 futures-lite.workspace = true
+proptest = { version = "1", default-features = false, features = ["std"] }
 rflasher-chips = { workspace = true, features = ["static-chips"] }
+
+[[test]]
+name = "properties"
+required-features = ["std"]

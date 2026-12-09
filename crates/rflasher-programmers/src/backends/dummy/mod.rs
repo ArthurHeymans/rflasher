@@ -176,7 +176,6 @@ impl DummyFlash {
 
     /// Validate the address phase of `cmd` and return the address
     fn address(&self, cmd: &SpiCommand<'_>, kind: AddressKind) -> Result<usize> {
-        let addr = cmd.address.unwrap_or(0);
         let expected = match kind {
             AddressKind::Native4 => AddressWidth::FourByte,
             AddressKind::Legacy if self.in_4byte_mode => AddressWidth::FourByte,
@@ -185,7 +184,10 @@ impl DummyFlash {
         // In 4-byte mode a legacy opcode also accepts the 3-byte form only
         // when the chip is not in that mode; the reverse mismatch is what
         // breaks real chips (the address shifts by a byte).
-        if cmd.address_width != expected {
+        let Some(addr) = cmd.address_value() else {
+            return Err(Error::SpiTransferFailed);
+        };
+        if cmd.address_width() != expected {
             return Err(Error::SpiTransferFailed);
         }
         if expected == AddressWidth::ThreeByte && addr > 0x00FF_FFFF {

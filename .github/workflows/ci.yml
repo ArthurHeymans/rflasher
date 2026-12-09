@@ -18,7 +18,7 @@ jobs:
         with:
           components: rustfmt
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo xtask verify fmt
 
   clippy:
     name: Clippy
@@ -36,11 +36,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libudev-dev
       - name: Run Clippy
-        run: |
-          cargo clippy --workspace --exclude rflasher-wasm --all-targets --features rflasher/linux-gpio,rflasher/ati-spi,rflasher/repl,rflasher/gen-tools -- -D warnings
-          cargo clippy -p rflasher --no-default-features --features portable-programmers --all-targets -- -D warnings
-          # Firmware builds these without alloc, where some types differ.
-          cargo clippy -p rflasher-chip-types -p rflasher-core -p rflasher-internal --no-default-features -- -D warnings
+        run: cargo xtask verify clippy
 
   test:
     name: Tests
@@ -56,7 +52,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libudev-dev
       - name: Run tests
-        run: cargo test --workspace --exclude rflasher-wasm --features rflasher/linux-gpio,rflasher/ati-spi,rflasher/repl,rflasher/gen-tools
+        run: cargo xtask verify test
 
   build:
     name: Build
@@ -74,7 +70,7 @@ jobs:
       - name: Build all native programmers
         run: cargo build -p rflasher --no-default-features --features all-programmers --release
       - name: Validate packaged static chip database
-        run: ./scripts/check-packaged-chips.sh
+        run: cargo xtask verify package
 
   build-portable:
     name: Build portable (${{ matrix.os }})
@@ -103,30 +99,26 @@ jobs:
         with:
           targets: x86_64-unknown-none
       - uses: Swatinem/rust-cache@v2.9.1
-      - name: Check chip model without std
-        run: cargo check -p rflasher-chip-types --no-default-features --target x86_64-unknown-none
-      - name: Check chip model with alloc
-        run: cargo check -p rflasher-chip-types --no-default-features --features alloc --target x86_64-unknown-none
-      - name: Check rflasher-core without std
-        run: cargo check -p rflasher-core --no-default-features --target x86_64-unknown-none
-      - name: Check rflasher-core with alloc without std
-        run: cargo check -p rflasher-core --no-default-features --features alloc --target x86_64-unknown-none
-      - name: Check rflasher-internal without std
-        run: cargo check -p rflasher-internal --no-default-features --target x86_64-unknown-none
-      - name: Check selected firmware catalog without an allocator
-        run: cargo check --manifest-path crates/rflasher-chips-codegen/tests/firmware/Cargo.toml --target x86_64-unknown-none
-      - name: Check selected firmware catalog with alloc enabled
-        run: cargo check --manifest-path crates/rflasher-chips-codegen/tests/firmware/Cargo.toml --target x86_64-unknown-none --features alloc
-      - name: Test selected firmware catalog and SPI operations
-        run: cargo test --manifest-path crates/rflasher-chips-codegen/tests/firmware/Cargo.toml
-      - name: Test allocation-free operations with alloc enabled
-        run: cargo test --manifest-path crates/rflasher-chips-codegen/tests/firmware/Cargo.toml --features alloc
+      - name: Run no_std checks and firmware tests
+        run: cargo xtask verify no-std
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2.9.1
+      - name: Run Miri
+        run: cargo xtask verify miri
 
   wasm:
     name: WASM Build
     runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: --cfg=web_sys_unstable_apis
     steps:
       - uses: actions/checkout@v7
         with:
@@ -136,7 +128,5 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2.9.1
-      - name: Clippy (WASM)
-        run: cargo clippy --package rflasher-wasm --target wasm32-unknown-unknown -- -D warnings
-      - name: Build (WASM)
-        run: cargo build --package rflasher-wasm --target wasm32-unknown-unknown --release
+      - name: Clippy and build (WASM)
+        run: cargo xtask verify wasm

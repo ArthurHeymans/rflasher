@@ -76,15 +76,75 @@ pub(crate) enum ProgressUpdate {
     Verifying { done: usize, total: usize },
 }
 
+/// Ownership state of the programmer shared between UI and async tasks.
+#[derive(Default)]
+pub(crate) enum SharedProgrammer {
+    #[default]
+    Disconnected,
+    Connecting,
+    Idle(Box<Programmer>),
+    Busy,
+}
+
 /// Shared state between UI and async tasks
 #[derive(Default)]
 pub(crate) struct SharedState {
     /// Messages from async tasks
     pub(crate) messages: Vec<AsyncMessage>,
-    /// The connected programmer (if any)
-    pub(crate) programmer: Option<Programmer>,
-    /// Whether an async operation is running
-    pub(crate) busy: bool,
+    /// Current programmer ownership state
+    pub(crate) programmer: SharedProgrammer,
+}
+
+impl SharedState {
+    /// Mark a connection attempt in progress (only valid when disconnected).
+    pub(crate) fn begin_connect(&mut self) -> bool {
+        if matches!(self.programmer, SharedProgrammer::Disconnected) {
+            self.programmer = SharedProgrammer::Connecting;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Finish a connection attempt with either the opened programmer or `None`.
+    pub(crate) fn finish_connect(&mut self, programmer: Option<Programmer>) {
+        if matches!(self.programmer, SharedProgrammer::Connecting) {
+            self.programmer = match programmer {
+                Some(p) => SharedProgrammer::Idle(Box::new(p)),
+                None => SharedProgrammer::Disconnected,
+            };
+        }
+    }
+
+    /// Borrow ownership of an idle programmer for an async operation.
+    pub(crate) fn take_idle(&mut self) -> Option<Programmer> {
+        match std::mem::replace(&mut self.programmer, SharedProgrammer::Busy) {
+            SharedProgrammer::Idle(p) => Some(*p),
+            other => {
+                self.programmer = other;
+                None
+            }
+        }
+    }
+
+    /// Return the programmer once an async operation finishes.
+    pub(crate) fn return_idle(&mut self, programmer: Programmer) {
+        debug_assert!(matches!(self.programmer, SharedProgrammer::Busy));
+        if matches!(self.programmer, SharedProgrammer::Busy) {
+            self.programmer = SharedProgrammer::Idle(Box::new(programmer));
+        }
+    }
+
+    /// Disconnect and take the idle programmer for shutdown, if any.
+    pub(crate) fn disconnect(&mut self) -> Option<Programmer> {
+        match std::mem::replace(&mut self.programmer, SharedProgrammer::Disconnected) {
+            SharedProgrammer::Idle(p) => Some(*p),
+            other => {
+                self.programmer = other;
+                None
+            }
+        }
+    }
 }
 
 pub(crate) type SharedStateRef = Rc<RefCell<SharedState>>;
@@ -225,15 +285,31 @@ pub(crate) struct ChipInfo {
     pub(crate) from_database: bool,
 }
 
+/// State that exists only while connected to a programmer.
+pub(crate) struct ConnectedSession {
+    pub(crate) programmer_name: String,
+    pub(crate) chip_info: Option<ChipInfo>,
+    pub(crate) operation: OperationState,
+}
+
+impl ConnectedSession {
+    pub(crate) fn new(programmer_name: String) -> Self {
+        Self {
+            programmer_name,
+            chip_info: None,
+            operation: OperationState::Idle,
+        }
+    }
+}
+
 /// Connection state
 #[derive(Default)]
 pub(crate) enum ConnectionState {
     #[default]
     Disconnected,
     Connecting,
-    Connected {
-        programmer_name: String,
-    },
+    Connected(ConnectedSession),
+    Disconnecting,
 }
 
 /// Current operation state

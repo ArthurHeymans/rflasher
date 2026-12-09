@@ -23,8 +23,7 @@ impl SpiMaster for UidMaster {
     async fn execute(&mut self, cmd: &mut SpiCommand<'_>) -> Result<()> {
         self.commands += 1;
         assert_eq!(cmd.opcode, opcodes::RDUID);
-        assert_eq!(cmd.address, None);
-        assert_eq!(cmd.address_width, AddressWidth::None);
+        assert_eq!(cmd.address, crate::spi::SpiAddress::None);
         assert_eq!(cmd.io_mode, IoMode::Single);
         assert_eq!(cmd.dummy_cycles, 32);
         assert!(cmd.write_data.is_empty());

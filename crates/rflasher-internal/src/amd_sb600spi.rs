@@ -16,7 +16,7 @@ use rflasher_core::chip::FlashChip;
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
 use rflasher_core::flash::{self, FlashContext};
 use rflasher_core::programmer::{FlashAccess, SpiFeatures, SpiMaster};
-use rflasher_core::spi::{AddressWidth, IoMode, SpiCommand, opcodes};
+use rflasher_core::spi::{IoMode, SpiAddress, SpiCommand, opcodes};
 
 /// Size of the SB600/SB700/SB800 SPI ring-buffer FIFO in bytes.
 pub const SB600_FIFO_SIZE: usize = 8;
@@ -891,16 +891,12 @@ impl<H: HostAccess> Sb600SpiController<H> {
             return Err(CoreError::IoModeNotSupported);
         }
         if !cmd.dummy_cycles.is_multiple_of(8)
-            || !matches!(
-                cmd.address_width,
-                AddressWidth::None | AddressWidth::ThreeByte
-            )
-            || cmd.address.is_some() != (cmd.address_width == AddressWidth::ThreeByte)
+            || matches!(cmd.address, SpiAddress::FourByte(_))
             || self.is_restricted(cmd.opcode)
         {
             return Err(CoreError::OpcodeNotSupported);
         }
-        if let Some(addr) = cmd.address {
+        if let SpiAddress::ThreeByte(addr) = cmd.address {
             let span = u32::try_from(cmd.write_data.len().max(cmd.read_buf.len()))
                 .map_err(|_| CoreError::AddressOutOfBounds)?;
             if addr >= LIMIT_3BYTE || addr.checked_add(span).is_none_or(|end| end > LIMIT_3BYTE) {

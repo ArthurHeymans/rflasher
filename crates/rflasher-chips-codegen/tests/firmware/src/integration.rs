@@ -131,7 +131,7 @@ impl SpiMaster for MemorySpi {
                 self.status_writes += 1;
             }
             0x03 => {
-                let start = command.address.unwrap() as usize;
+                let start = command.address_value().unwrap() as usize;
                 command
                     .read_buf
                     .copy_from_slice(&self.flash[start..start + command.read_buf.len()]);
@@ -140,7 +140,7 @@ impl SpiMaster for MemorySpi {
                 if !self.enabled || self.status & 0x3c != 0 {
                     return Err(Error::WriteProtected);
                 }
-                let start = command.address.unwrap() as usize;
+                let start = command.address_value().unwrap() as usize;
                 if command.opcode == 0x20 {
                     assert_eq!(start % 4096, 0);
                     self.flash[start..start + 4096].fill(0xff);

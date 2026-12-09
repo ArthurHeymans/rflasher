@@ -67,4 +67,6 @@ pub use operations::{OptimalEraseOp, read, select_erase_block, spi_program, spi_
 #[cfg(feature = "std")]
 pub(crate) use operations::select_probed_chip;
 #[cfg(feature = "std")]
-pub use operations::{ProbeOptions, ProbeResult, probe_detailed, probe_with_options};
+pub use operations::{
+    ProbeOptions, ProbeResult, ProbeSource, SfdpCrossCheck, probe_detailed, probe_with_options,
+};

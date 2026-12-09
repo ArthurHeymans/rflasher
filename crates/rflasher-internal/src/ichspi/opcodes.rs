@@ -1,6 +1,6 @@
 //! Software-sequencing opcode menus, atomic prefixes, and mutation gating.
 
-use super::{Footprint, IchSpiController, MutationIntent, Opcode, Opcodes, SpiMode};
+use super::{Footprint, IchSpiController, MutationIntent, Opcode, Opcodes};
 use crate::chipset::IchChipset;
 use crate::error::InternalError;
 use crate::host::{HostAccess, MmioAccess};
@@ -80,10 +80,30 @@ impl<H: HostAccess> IchSpiController<H> {
             opmenu_hi |= (op.opcode as u32) << (i * 8);
         }
 
-        self.change_register(self.ich7_swseq.preop, true, preop.into(), 0xffff);
-        self.change_register(self.ich7_swseq.optype, true, optype.into(), 0xffff);
-        self.change_register(self.ich7_swseq.opmenu, false, opmenu_lo, u32::MAX);
-        self.change_register(self.ich7_swseq.opmenu + 4, false, opmenu_hi, u32::MAX);
+        self.change_register(
+            self.ich7_swseq.preop,
+            super::RegWidth::U16,
+            preop.into(),
+            0xffff,
+        );
+        self.change_register(
+            self.ich7_swseq.optype,
+            super::RegWidth::U16,
+            optype.into(),
+            0xffff,
+        );
+        self.change_register(
+            self.ich7_swseq.opmenu,
+            super::RegWidth::U32,
+            opmenu_lo,
+            u32::MAX,
+        );
+        self.change_register(
+            self.ich7_swseq.opmenu + 4,
+            super::RegWidth::U32,
+            opmenu_hi,
+            u32::MAX,
+        );
 
         Ok(())
     }
@@ -161,10 +181,20 @@ impl<H: HostAccess> IchSpiController<H> {
             opmenu_hi |= (op.opcode as u32) << (i * 8);
         }
 
-        self.change_register(self.swseq.preop, true, preop.into(), 0xffff);
-        self.change_register(self.swseq.optype, true, optype.into(), 0xffff);
-        self.change_register(self.swseq.opmenu, false, opmenu_lo, u32::MAX);
-        self.change_register(self.swseq.opmenu + 4, false, opmenu_hi, u32::MAX);
+        self.change_register(self.swseq.preop, super::RegWidth::U16, preop.into(), 0xffff);
+        self.change_register(
+            self.swseq.optype,
+            super::RegWidth::U16,
+            optype.into(),
+            0xffff,
+        );
+        self.change_register(self.swseq.opmenu, super::RegWidth::U32, opmenu_lo, u32::MAX);
+        self.change_register(
+            self.swseq.opmenu + 4,
+            super::RegWidth::U32,
+            opmenu_hi,
+            u32::MAX,
+        );
 
         Ok(())
     }
@@ -176,7 +206,7 @@ impl<H: HostAccess> IchSpiController<H> {
     pub(super) fn adopt_chip(&mut self, chip: &rflasher_core::chip::FlashChip) {
         use rflasher_core::chip::Features;
         self.rdsr2 = chip.features.documents_rdsr2();
-        if self.mode != SpiMode::SoftwareSequencing || self.locked || self.swseq_locked {
+        if self.mode != super::ActiveMode::SoftwareSequencing || self.locked || self.swseq_locked {
             return;
         }
         let Some(mut opcodes) = self.opcodes.clone() else {

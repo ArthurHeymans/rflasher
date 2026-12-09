@@ -168,7 +168,7 @@ fn continuation_probe_matches_banked_ids() {
             max_read: 256,
         };
         let result = block_on(probe_detailed(&mut master, &db)).unwrap();
-        assert!(result.from_database);
+        assert!(result.is_from_database());
         assert_eq!(result.chip.name(), expected);
         assert_eq!(
             master
@@ -298,8 +298,12 @@ impl SpiMaster for ReadMaster {
         !(self.reject_native && opcode == opcodes::READ_4B) && self.reject_opcode != Some(opcode)
     }
     async fn execute(&mut self, cmd: &mut crate::spi::SpiCommand<'_>) -> Result<()> {
-        self.commands
-            .push((cmd.opcode, cmd.io_mode, cmd.address_width, cmd.dummy_cycles));
+        self.commands.push((
+            cmd.opcode,
+            cmd.io_mode,
+            cmd.address_width(),
+            cmd.dummy_cycles,
+        ));
         if self.fail_read && matches!(cmd.opcode, opcodes::READ | opcodes::READ_4B) {
             return Err(Error::SpiTransferFailed);
         }
@@ -464,7 +468,7 @@ impl SpiMaster for EraseMaster {
         256
     }
     async fn execute(&mut self, cmd: &mut crate::spi::SpiCommand<'_>) -> Result<()> {
-        self.commands.push((cmd.opcode, cmd.address));
+        self.commands.push((cmd.opcode, cmd.address_value()));
         if self.fail_erase && cmd.opcode == 0x20 {
             return Err(Error::SpiTransferFailed);
         }

@@ -118,7 +118,7 @@ impl SpiMaster for Master {
     async fn execute(&mut self, cmd: &mut SpiCommand<'_>) -> Result<()> {
         let mut s = self.0.lock().unwrap();
         s.commands.push((cmd.opcode, cmd.write_data.to_vec()));
-        let addr = cmd.address.unwrap_or(0) as usize;
+        let addr = cmd.address_value().unwrap_or(0) as usize;
         // AAI mode accepts only AAI, RDSR and WRDI. Busy erases accept RDSR only.
         if (s.aai_next.is_some() && !matches!(cmd.opcode, 0xad | 0x05 | 0x04))
             || (s.busy_us > 0 && cmd.opcode != 0x05)

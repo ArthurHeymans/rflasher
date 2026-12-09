@@ -735,16 +735,15 @@ fn spi_execute<M: SpiMaster>(
 
     let mut read_buf = vec![0u8; read_len];
 
-    let address_width = match address {
-        None => AddressWidth::None,
-        Some(a) if a <= 0xFFFFFF => AddressWidth::ThreeByte,
-        Some(_) => AddressWidth::FourByte,
+    let address = match address {
+        None => rflasher_core::spi::SpiAddress::None,
+        Some(a) if a <= 0xFFFFFF => rflasher_core::spi::SpiAddress::ThreeByte(a),
+        Some(a) => rflasher_core::spi::SpiAddress::FourByte(a),
     };
 
     let mut cmd = SpiCommand {
         opcode,
         address,
-        address_width,
         io_mode: IoMode::Single,
         dummy_cycles: dummy,
         write_data: &write_bytes,
@@ -850,10 +849,15 @@ fn spi_read_multi<M: SpiMaster>(
         _ => 0,
     };
 
+    let address = match addr_width {
+        AddressWidth::None => rflasher_core::spi::SpiAddress::None,
+        AddressWidth::ThreeByte => rflasher_core::spi::SpiAddress::ThreeByte(addr),
+        AddressWidth::FourByte => rflasher_core::spi::SpiAddress::FourByte(addr),
+    };
+
     let mut cmd = SpiCommand {
         opcode,
-        address: Some(addr),
-        address_width: addr_width,
+        address,
         io_mode,
         dummy_cycles: dummy,
         write_data: &[],
@@ -959,8 +963,7 @@ fn read_sfdp<M: SpiMaster>(
 
     let mut cmd = SpiCommand {
         opcode: opcodes::RDSFDP,
-        address: Some(addr),
-        address_width: AddressWidth::ThreeByte,
+        address: rflasher_core::spi::SpiAddress::ThreeByte(addr),
         io_mode: IoMode::Single,
         dummy_cycles: 8,
         write_data: &[],
