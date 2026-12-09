@@ -18,7 +18,7 @@
 
 use crate::error::{Error, Result};
 use crate::programmer::{SpiFeatures, SpiMaster};
-use crate::spi::{IoMode, SpiAddress, SpiCommand, opcodes};
+use crate::spi::{Addr24, IoMode, SpiAddress, SpiCommand, opcodes};
 
 // Timing constants for SPI flash operations.
 //
@@ -75,13 +75,6 @@ pub enum CommandAddressing {
 }
 
 impl CommandAddressing {
-    fn spi_address(self, addr: u32) -> SpiAddress {
-        match self {
-            Self::ThreeByte | Self::ExtendedAddressRegister(_) => SpiAddress::ThreeByte(addr),
-            Self::FourByte => SpiAddress::FourByte(addr),
-        }
-    }
-
     fn max_chunk_len(self, addr: u32, requested: usize) -> usize {
         match self {
             Self::ExtendedAddressRegister(_) => {
@@ -412,13 +405,13 @@ pub async fn program_page_with_addressing<M: SpiMaster + ?Sized>(
     data: &[u8],
     addressing: CommandAddressing,
 ) -> Result<()> {
-    let cmd_addr = select_command_address(master, addressing, addr).await?;
+    let address = select_command_address(master, addressing, addr).await?;
 
     write_enable(master).await?;
 
     let mut cmd = SpiCommand {
         opcode,
-        address: addressing.spi_address(cmd_addr),
+        address,
         io_mode: IoMode::Single,
         dummy_cycles: 0,
         write_data: data,
@@ -495,13 +488,24 @@ pub async fn aai_word_program<M: SpiMaster + ?Sized>(
         return Ok(());
     }
 
+    // Validate the full 24-bit range before sending WREN or entering AAI mode.
+    let last_offset = u32::try_from(data.len() - 1).map_err(|_| Error::AddressOutOfBounds)?;
+    let last_addr = addr
+        .checked_add(last_offset)
+        .ok_or(Error::AddressOutOfBounds)?;
+    Addr24::try_new(last_addr)?;
+
     let mut pos = 0usize;
     let mut current_addr = addr;
 
     // Handle leading odd byte: single byte-program (WREN + PP + addr + 1 byte)
     if !current_addr.is_multiple_of(2) {
         write_enable(master).await?;
-        let mut cmd = SpiCommand::write_3b(opcodes::PP, current_addr, &data[pos..pos + 1]);
+        let mut cmd = SpiCommand::write_3b(
+            opcodes::PP,
+            Addr24::try_new(current_addr)?,
+            &data[pos..pos + 1],
+        );
         master.execute(&mut cmd).await?;
         wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
         pos += 1;
@@ -513,7 +517,11 @@ pub async fn aai_word_program<M: SpiMaster + ?Sized>(
         let result: Result<()> = async {
             // First AAI command: WREN then AAI_WP + 3-byte address + 2 data bytes
             write_enable(master).await?;
-            let mut cmd = SpiCommand::write_3b(opcodes::AAI_WP, current_addr, &data[pos..pos + 2]);
+            let mut cmd = SpiCommand::write_3b(
+                opcodes::AAI_WP,
+                Addr24::try_new(current_addr)?,
+                &data[pos..pos + 2],
+            );
             master.execute(&mut cmd).await?;
             wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
             pos += 2;
@@ -544,7 +552,11 @@ pub async fn aai_word_program<M: SpiMaster + ?Sized>(
     // Handle trailing odd byte (when original data length was odd)
     if pos < data.len() {
         write_enable(master).await?;
-        let mut cmd = SpiCommand::write_3b(opcodes::PP, current_addr, &data[pos..pos + 1]);
+        let mut cmd = SpiCommand::write_3b(
+            opcodes::PP,
+            Addr24::try_new(current_addr)?,
+            &data[pos..pos + 1],
+        );
         master.execute(&mut cmd).await?;
         wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
     }
@@ -575,13 +587,13 @@ pub async fn erase_block<M: SpiMaster + ?Sized>(
     poll_delay_us: u32,
     timeout_us: u32,
 ) -> Result<()> {
-    let cmd_addr = select_command_address(master, addressing, addr).await?;
+    let address = select_command_address(master, addressing, addr).await?;
 
     write_enable(master).await?;
 
     let mut cmd = SpiCommand {
         opcode,
-        address: addressing.spi_address(cmd_addr),
+        address,
         io_mode: IoMode::Single,
         dummy_cycles: 0,
         write_data: &[],
@@ -657,13 +669,14 @@ async fn select_command_address<M: SpiMaster + ?Sized>(
     master: &mut M,
     addressing: CommandAddressing,
     addr: u32,
-) -> Result<u32> {
+) -> Result<SpiAddress> {
     match addressing {
         CommandAddressing::ExtendedAddressRegister(features) => {
             set_extended_address(master, features, (addr >> 24) as u8).await?;
-            Ok(addr & 0x00FF_FFFF)
+            Ok(SpiAddress::ThreeByte(Addr24::try_new(addr & 0x00FF_FFFF)?))
         }
-        CommandAddressing::ThreeByte | CommandAddressing::FourByte => Ok(addr),
+        CommandAddressing::ThreeByte => Ok(SpiAddress::ThreeByte(Addr24::try_new(addr)?)),
+        CommandAddressing::FourByte => Ok(SpiAddress::FourByte(addr)),
     }
 }
 
@@ -749,7 +762,7 @@ pub async fn read_sfdp<M: SpiMaster + ?Sized>(
         let chunk = &mut buf[offset..offset + chunk_len];
         let mut cmd = SpiCommand {
             opcode: opcodes::RDSFDP,
-            address: SpiAddress::ThreeByte(addr + offset as u32),
+            address: SpiAddress::ThreeByte(Addr24::try_new(addr + offset as u32)?),
             io_mode: crate::spi::IoMode::Single,
             dummy_cycles: 8, // SFDP requires 8 dummy cycles
             write_data: &[],
@@ -803,11 +816,11 @@ async fn read_multi_io<M: SpiMaster + ?Sized>(
             addressing.max_chunk_len(current_addr, core::cmp::min(max_len, buf.len() - offset));
         let chunk = &mut buf[offset..offset + chunk_len];
 
-        let cmd_addr = select_command_address(master, addressing, current_addr).await?;
+        let address = select_command_address(master, addressing, current_addr).await?;
 
         let mut cmd = SpiCommand {
             opcode,
-            address: addressing.spi_address(cmd_addr),
+            address,
             io_mode,
             dummy_cycles,
             write_data: &[],
@@ -1508,5 +1521,42 @@ mod extended_address_tests {
             block_on(read_dual_out_3b(&mut master, 0, &mut buf)),
             Err(Error::ProgrammerError)
         ));
+    }
+
+    #[test]
+    fn out_of_range_3b_writes_and_erases_send_no_commands() {
+        let mut master = RecordingMaster::default();
+        assert_eq!(
+            block_on(program_page_3b(&mut master, 0x0100_0000, &[0x5A])),
+            Err(Error::AddressOutOfBounds)
+        );
+        assert_eq!(
+            block_on(erase_block(
+                &mut master,
+                opcodes::SE_20,
+                0x0100_0000,
+                CommandAddressing::ThreeByte,
+                10,
+                100,
+            )),
+            Err(Error::AddressOutOfBounds)
+        );
+        assert_eq!(
+            block_on(aai_word_program(&mut master, 0x0100_0000, &[0x11, 0x22])),
+            Err(Error::AddressOutOfBounds)
+        );
+        assert_eq!(
+            block_on(aai_word_program(
+                &mut master,
+                0x00FF_FFFF,
+                &[0x11, 0x22, 0x33]
+            )),
+            Err(Error::AddressOutOfBounds)
+        );
+        assert!(
+            master.0.is_empty(),
+            "expected no SPI commands (not even WREN/WRDI), got {:?}",
+            master.0
+        );
     }
 }

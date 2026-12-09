@@ -1165,7 +1165,10 @@ mod tests {
                 }
                 opcodes::RES => {
                     self.res_calls += 1;
-                    assert_eq!(cmd.address, crate::spi::SpiAddress::ThreeByte(0));
+                    assert_eq!(
+                        cmd.address,
+                        crate::spi::SpiAddress::ThreeByte(crate::spi::Addr24::ZERO)
+                    );
                     assert_eq!(cmd.dummy_cycles, 0);
                     assert_eq!(cmd.read_buf.len(), 2);
                     if let Some(e) = self.res_error {

@@ -1208,6 +1208,7 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
         // Add address if present
         match cmd.address {
             SpiAddress::ThreeByte(addr) => {
+                let addr = addr.get();
                 Self::check_swseq_range(addr, cmd.write_data.len().max(cmd.read_buf.len()))
                     .map_err(InternalError::to_core_error)?;
                 writearr[1] = ((addr >> 16) & 0xff) as u8;

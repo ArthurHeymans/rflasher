@@ -190,9 +190,6 @@ impl DummyFlash {
         if cmd.address_width() != expected {
             return Err(Error::SpiTransferFailed);
         }
-        if expected == AddressWidth::ThreeByte && addr > 0x00FF_FFFF {
-            return Err(Error::SpiTransferFailed);
-        }
         Ok(addr as usize)
     }
 
@@ -451,15 +448,23 @@ mod tests {
         block_on(flash.execute(&mut cmd))
     }
 
+    fn a24(addr: u32) -> rflasher_core::spi::Addr24 {
+        rflasher_core::spi::Addr24::new(addr).unwrap()
+    }
+
     fn program(flash: &mut DummyFlash, addr: u32, data: &[u8]) {
         block_on(protocol::write_enable(flash)).unwrap();
-        run(flash, SpiCommand::write_3b(opcodes::PP, addr, data)).unwrap();
+        run(flash, SpiCommand::write_3b(opcodes::PP, a24(addr), data)).unwrap();
         block_on(protocol::wait_ready(flash, 1, 1000)).unwrap();
     }
 
     fn read(flash: &mut DummyFlash, addr: u32, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
-        run(flash, SpiCommand::read_3b(opcodes::READ, addr, &mut buf)).unwrap();
+        run(
+            flash,
+            SpiCommand::read_3b(opcodes::READ, a24(addr), &mut buf),
+        )
+        .unwrap();
         buf
     }
 
@@ -494,7 +499,7 @@ mod tests {
 
         // Erase the sector
         block_on(protocol::write_enable(&mut flash)).unwrap();
-        run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, 0)).unwrap();
+        run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, a24(0))).unwrap();
         block_on(protocol::wait_ready(&mut flash, 1, 1000)).unwrap();
 
         // Verify it's erased
@@ -513,7 +518,11 @@ mod tests {
         block_on(protocol::write_enable(&mut flash)).unwrap();
         assert_eq!(status(&mut flash) & opcodes::SR1_WEL, opcodes::SR1_WEL);
 
-        run(&mut flash, SpiCommand::write_3b(opcodes::PP, 0, &[0x00])).unwrap();
+        run(
+            &mut flash,
+            SpiCommand::write_3b(opcodes::PP, a24(0), &[0x00]),
+        )
+        .unwrap();
         // WEL clears when the operation starts, and WIP stays up for the
         // configured number of status reads.
         assert_eq!(status(&mut flash), opcodes::SR1_WIP);
@@ -525,20 +534,28 @@ mod tests {
     fn modifying_commands_while_busy_are_an_error() {
         let mut flash = small_flash();
         block_on(protocol::write_enable(&mut flash)).unwrap();
-        run(&mut flash, SpiCommand::write_3b(opcodes::PP, 0, &[0x00])).unwrap();
+        run(
+            &mut flash,
+            SpiCommand::write_3b(opcodes::PP, a24(0), &[0x00]),
+        )
+        .unwrap();
         // Still busy: a client that skips WIP polling would lose these.
         assert!(run(&mut flash, SpiCommand::simple(opcodes::WREN)).is_err());
-        assert!(run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, 0)).is_err());
+        assert!(run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, a24(0))).is_err());
     }
 
     #[test]
     fn program_and_erase_without_wel_are_silently_ignored() {
         let mut flash = small_flash();
-        run(&mut flash, SpiCommand::write_3b(opcodes::PP, 0, &[0x00])).unwrap();
+        run(
+            &mut flash,
+            SpiCommand::write_3b(opcodes::PP, a24(0), &[0x00]),
+        )
+        .unwrap();
         assert_eq!(read(&mut flash, 0, 1), [0xFF]);
 
         program(&mut flash, 0, &[0x00]);
-        run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, 0)).unwrap();
+        run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, a24(0))).unwrap();
         assert_eq!(read(&mut flash, 0, 1), [0x00]);
     }
 
@@ -565,7 +582,11 @@ mod tests {
         assert_eq!(read(&mut flash, 0, 1), [0xFF]);
 
         block_on(protocol::write_enable(&mut flash)).unwrap();
-        run(&mut flash, SpiCommand::erase_3b(opcodes::SE_20, 0x1_F000)).unwrap();
+        run(
+            &mut flash,
+            SpiCommand::erase_3b(opcodes::SE_20, a24(0x1_F000)),
+        )
+        .unwrap();
         block_on(protocol::wait_ready(&mut flash, 1, 1000)).unwrap();
         assert_eq!(read(&mut flash, 0x1_F000, 1), [0x00]);
 
@@ -587,7 +608,11 @@ mod tests {
             opcodes::QIOR,
         ] {
             let mut buf = [0u8; 4];
-            run(&mut flash, SpiCommand::read_3b(opcode, 0x100, &mut buf)).unwrap();
+            run(
+                &mut flash,
+                SpiCommand::read_3b(opcode, a24(0x100), &mut buf),
+            )
+            .unwrap();
             assert_eq!(buf, [1, 2, 3, 4], "opcode {opcode:#04x}");
         }
         for opcode in [opcodes::READ_4B, opcodes::DOR_4B, opcodes::QIOR_4B] {
@@ -608,7 +633,7 @@ mod tests {
         assert!(
             run(
                 &mut flash,
-                SpiCommand::read_3b(opcodes::READ_4B, 0, &mut buf)
+                SpiCommand::read_3b(opcodes::READ_4B, a24(0), &mut buf)
             )
             .is_err()
         );
@@ -622,7 +647,13 @@ mod tests {
         // In 4-byte mode the legacy opcodes need four address bytes.
         run(&mut flash, SpiCommand::simple(opcodes::EN4B)).unwrap();
         assert!(flash.in_4byte_mode());
-        assert!(run(&mut flash, SpiCommand::read_3b(opcodes::READ, 0, &mut buf)).is_err());
+        assert!(
+            run(
+                &mut flash,
+                SpiCommand::read_3b(opcodes::READ, a24(0), &mut buf)
+            )
+            .is_err()
+        );
         run(&mut flash, SpiCommand::read_4b(opcodes::READ, 0, &mut buf)).unwrap();
     }
 }

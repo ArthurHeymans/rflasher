@@ -897,9 +897,10 @@ impl<H: HostAccess> Sb600SpiController<H> {
             return Err(CoreError::OpcodeNotSupported);
         }
         if let SpiAddress::ThreeByte(addr) = cmd.address {
+            let addr = addr.get();
             let span = u32::try_from(cmd.write_data.len().max(cmd.read_buf.len()))
                 .map_err(|_| CoreError::AddressOutOfBounds)?;
-            if addr >= LIMIT_3BYTE || addr.checked_add(span).is_none_or(|end| end > LIMIT_3BYTE) {
+            if addr.checked_add(span).is_none_or(|end| end > LIMIT_3BYTE) {
                 return Err(CoreError::AddressOutOfBounds);
             }
         }

@@ -1,6 +1,6 @@
 //! SPI command structure
 
-use super::{AddressWidth, IoMode, SpiAddress};
+use super::{Addr24, AddressWidth, IoMode, SpiAddress};
 
 /// A single SPI transaction
 ///
@@ -64,7 +64,7 @@ impl<'a> SpiCommand<'a> {
     }
 
     /// Create a read command with 3-byte address (e.g., READ)
-    pub fn read_3b(opcode: u8, addr: u32, buf: &'a mut [u8]) -> Self {
+    pub fn read_3b(opcode: u8, addr: Addr24, buf: &'a mut [u8]) -> Self {
         Self {
             opcode,
             address: SpiAddress::ThreeByte(addr),
@@ -88,7 +88,7 @@ impl<'a> SpiCommand<'a> {
     }
 
     /// Create a write command with 3-byte address (e.g., PP)
-    pub fn write_3b(opcode: u8, addr: u32, data: &'a [u8]) -> Self {
+    pub fn write_3b(opcode: u8, addr: Addr24, data: &'a [u8]) -> Self {
         Self {
             opcode,
             address: SpiAddress::ThreeByte(addr),
@@ -112,7 +112,7 @@ impl<'a> SpiCommand<'a> {
     }
 
     /// Create an erase command with 3-byte address
-    pub fn erase_3b(opcode: u8, addr: u32) -> Self {
+    pub fn erase_3b(opcode: u8, addr: Addr24) -> Self {
         Self {
             opcode,
             address: SpiAddress::ThreeByte(addr),
@@ -238,18 +238,12 @@ impl<'a> SpiCommand<'a> {
 
     /// Prepare a single-I/O outbound byte frame (`opcode + address + dummy + write_data`).
     ///
-    /// Rejects non-single I/O modes (`Error::IoModeNotSupported`), 3-byte
-    /// addresses above `0xFF_FFFF` (`Error::AddressOutOfBounds`), and
+    /// Rejects non-single I/O modes (`Error::IoModeNotSupported`) and
     /// non-byte-aligned dummy cycle counts (`Error::SpiTransferFailed`).
     #[cfg(feature = "alloc")]
     pub fn single_io_frame(&self) -> crate::error::Result<alloc::vec::Vec<u8>> {
         if self.io_mode != IoMode::Single {
             return Err(crate::error::Error::IoModeNotSupported);
-        }
-        if let SpiAddress::ThreeByte(addr) = self.address
-            && addr > 0x00FF_FFFF
-        {
-            return Err(crate::error::Error::AddressOutOfBounds);
         }
         if !self.dummy_cycles.is_multiple_of(8) {
             return Err(crate::error::Error::SpiTransferFailed);
@@ -270,16 +264,17 @@ mod tests {
     #[test]
     fn dummy_bytes_accounts_for_io_mode_bus_width() {
         let mut buf = [0u8; 4];
+        let addr = Addr24::new(0x123456).unwrap();
 
         // Single I/O (1 line): 8 dummy cycles = 1 byte
-        let single = SpiCommand::read_3b(0x0B, 0x123456, &mut buf).with_dummy_cycles(8);
+        let single = SpiCommand::read_3b(0x0B, addr, &mut buf).with_dummy_cycles(8);
         assert_eq!(single.dummy_bytes(), 1);
         assert_eq!(single.header_len(), 5);
 
         // DualOut (1-1-2): address/dummy phase is 1 line, 8 cycles = 1 byte
         let dual_out = SpiCommand {
             opcode: 0x3B,
-            address: SpiAddress::ThreeByte(0x123456),
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::DualOut,
             dummy_cycles: 8,
             write_data: &[],
@@ -290,7 +285,7 @@ mod tests {
         // DualIo (1-2-2): address/dummy phase is 2 lines, 4 cycles = 1 byte
         let dual_io = SpiCommand {
             opcode: 0xBB,
-            address: SpiAddress::ThreeByte(0x123456),
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::DualIo,
             dummy_cycles: 4,
             write_data: &[],
@@ -301,7 +296,7 @@ mod tests {
         // QuadIo (1-4-4): address/dummy phase is 4 lines, 6 cycles = 3 bytes
         let quad_io = SpiCommand {
             opcode: 0xEB,
-            address: SpiAddress::ThreeByte(0x123456),
+            address: SpiAddress::ThreeByte(addr),
             io_mode: IoMode::QuadIo,
             dummy_cycles: 6,
             write_data: &[],
@@ -320,7 +315,7 @@ mod tests {
     fn single_io_frame_encodes_valid_and_rejects_malformed_commands() {
         use crate::error::Error;
 
-        let write_cmd = SpiCommand::write_3b(0x02, 0x12_3456, &[0xAA, 0xBB]);
+        let write_cmd = SpiCommand::write_3b(0x02, Addr24::new(0x12_3456).unwrap(), &[0xAA, 0xBB]);
         assert_eq!(
             write_cmd.single_io_frame(),
             Ok(alloc::vec![0x02, 0x12, 0x34, 0x56, 0xAA, 0xBB])
@@ -333,13 +328,18 @@ mod tests {
             Ok(alloc::vec![0x0C, 0x01, 0x02, 0x03, 0x04, 0xFF])
         );
 
-        let multi_io = SpiCommand::read_3b(0x3B, 0x1000, &mut buf).with_io_mode(IoMode::DualOut);
+        let a1000 = Addr24::new(0x1000).unwrap();
+        let multi_io = SpiCommand::read_3b(0x3B, a1000, &mut buf).with_io_mode(IoMode::DualOut);
         assert_eq!(multi_io.single_io_frame(), Err(Error::IoModeNotSupported));
 
-        let bad_dummy = SpiCommand::read_3b(0x0B, 0x1000, &mut buf).with_dummy_cycles(6);
+        let bad_dummy = SpiCommand::read_3b(0x0B, a1000, &mut buf).with_dummy_cycles(6);
         assert_eq!(bad_dummy.single_io_frame(), Err(Error::SpiTransferFailed));
 
-        let oob_3b = SpiCommand::read_3b(0x03, 0x0100_0000, &mut buf);
-        assert_eq!(oob_3b.single_io_frame(), Err(Error::AddressOutOfBounds));
+        assert_eq!(Addr24::try_new(0x0100_0000), Err(Error::AddressOutOfBounds));
+        let max_cmd = SpiCommand::read_3b(0x03, Addr24::MAX, &mut buf);
+        assert_eq!(
+            max_cmd.single_io_frame().as_deref(),
+            Ok(&[0x03, 0xFF, 0xFF, 0xFF][..])
+        );
     }
 }

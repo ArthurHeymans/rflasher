@@ -205,12 +205,12 @@ fn swseq_address_limits_and_erase_geometry() {
         assert!(c.controller_erase(0, 4096).is_err());
         assert!(c.controller_erase(limit - 4096, 8192).is_err());
 
-        let mut cmd = SpiCommand::write_3b(JEDEC_BYTE_PROGRAM, limit, &[1]);
-        assert!(c.execute(&mut cmd).is_err());
-        let mut cmd = SpiCommand::erase_3b(JEDEC_SE, limit);
-        assert!(c.execute(&mut cmd).is_err());
         let mut buf = [0; 2];
-        let mut cmd = SpiCommand::read_3b(JEDEC_READ, limit - 1, &mut buf);
+        let mut cmd = SpiCommand::read_3b(
+            JEDEC_READ,
+            rflasher_core::spi::Addr24::new(limit - 1).unwrap(),
+            &mut buf,
+        );
         assert!(c.execute(&mut cmd).is_err());
 
         let crossing = [JEDEC_BYTE_PROGRAM, 0xff, 0xff, 0xff, 1, 2];
@@ -253,7 +253,10 @@ fn chip_specific_erase_still_uses_raw_command() {
         let host = c.host.clone();
         let mmio = c.spibar.clone();
         c.execute(&mut SpiCommand::simple(JEDEC_WREN)).unwrap();
-        let _ = c.execute(&mut SpiCommand::erase_3b(JEDEC_SE, 0xfff000));
+        let _ = c.execute(&mut SpiCommand::erase_3b(
+            JEDEC_SE,
+            rflasher_core::spi::Addr24::new(0xfff000).unwrap(),
+        ));
         // The fake may report a cycle error, but the command was issued.
         assert!(!host.writes().is_empty());
         assert!(!mmio.writes().is_empty());
@@ -1528,8 +1531,15 @@ fn raw_swseq_commands_are_checked_like_the_hardware_checks_cycles() {
         };
         let host = c.host.clone();
         for mut cmd in [
-            SpiCommand::write_3b(JEDEC_BYTE_PROGRAM, 0x1fff0, &[0; 0x20]),
-            SpiCommand::erase_3b(JEDEC_BE_D8, 0x20000),
+            SpiCommand::write_3b(
+                JEDEC_BYTE_PROGRAM,
+                rflasher_core::spi::Addr24::new(0x1fff0).unwrap(),
+                &[0; 0x20],
+            ),
+            SpiCommand::erase_3b(
+                JEDEC_BE_D8,
+                rflasher_core::spi::Addr24::new(0x20000).unwrap(),
+            ),
             // Could erase anything; the chip size is unknown here.
             SpiCommand::simple(JEDEC_CE_C7),
         ] {
@@ -1550,7 +1560,10 @@ fn raw_swseq_commands_are_checked_like_the_hardware_checks_cycles() {
         // is checked before planned erases instead.
         for mut cmd in [
             SpiCommand::write_reg(JEDEC_WRSR, &[0]),
-            SpiCommand::erase_3b(JEDEC_BE_D8, 0x10000),
+            SpiCommand::erase_3b(
+                JEDEC_BE_D8,
+                rflasher_core::spi::Addr24::new(0x10000).unwrap(),
+            ),
         ] {
             assert_ne!(c.execute(&mut cmd), Err(CoreError::RegionProtected));
         }
@@ -2153,7 +2166,8 @@ fn swseq_read_refuses_fast_read_fallback_without_read_opcode() {
         };
         assert!(matches!(raw_res, Err(InternalError::NotSupported(_))));
 
-        let mut cmd = SpiCommand::read_3b(JEDEC_FAST_READ, 0, &mut buf);
+        let mut cmd =
+            SpiCommand::read_3b(JEDEC_FAST_READ, rflasher_core::spi::Addr24::ZERO, &mut buf);
         assert_eq!(
             Controller::execute(&mut c, &mut cmd),
             Err(CoreError::OpcodeNotSupported)
