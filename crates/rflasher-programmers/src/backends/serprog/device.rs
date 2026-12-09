@@ -19,10 +19,43 @@ use rflasher_core::spi::SpiCommand;
 pub struct Serprog<T: Transport> {
     /// Transport layer (serial or TCP)
     transport: T,
-    /// Programmer capabilities
+    /// Programmer capabilities (always populated before `Serprog` is constructed)
     info: ProgrammerInfo,
-    /// Whether automatic command checking is enabled
-    auto_check: bool,
+}
+
+/// Send a raw serprog command without checking `CommandMap` (used during handshake
+/// before `Q_CMDMAP` has been queried, and as the transport primitive for `do_command`).
+async fn send_raw_command<T: Transport>(
+    transport: &mut T,
+    cmd: u8,
+    params: &[u8],
+    ret_buf: &mut [u8],
+) -> Result<()> {
+    transport.write(&[cmd]).await?;
+
+    if !params.is_empty() {
+        transport.write(params).await?;
+    }
+
+    let mut response = [0u8];
+    transport.read(&mut response).await?;
+
+    if response[0] == S_NAK {
+        return Err(SerprogError::Nak(cmd));
+    }
+
+    if response[0] != S_ACK {
+        return Err(SerprogError::InvalidResponse {
+            command: cmd,
+            response: response[0],
+        });
+    }
+
+    if !ret_buf.is_empty() {
+        transport.read(ret_buf).await?;
+    }
+
+    Ok(())
 }
 
 impl<T: Transport> Serprog<T> {
@@ -33,27 +66,31 @@ impl<T: Transport> Serprog<T> {
     /// 2. Query interface version
     /// 3. Query command map
     /// 4. Query programmer capabilities
-    pub async fn new(transport: T) -> Result<Self> {
-        let mut serprog = Self {
-            transport,
-            info: ProgrammerInfo::default(),
-            auto_check: false,
-        };
-
+    pub async fn new(mut transport: T) -> Result<Self> {
         // Synchronize protocol
-        serprog.synchronize().await?;
+        Self::synchronize_transport(&mut transport).await?;
         log::debug!("serprog: Synchronized");
 
-        // Query interface version
-        let version = serprog.query_iface().await?;
+        // Query interface version (before cmdmap is known)
+        let mut iface_buf = [0u8; 2];
+        send_raw_command(&mut transport, S_CMD_Q_IFACE, &[], &mut iface_buf).await?;
+        let version = u16::from_le_bytes(iface_buf);
         if version != SERPROG_PROTOCOL_VERSION {
             return Err(SerprogError::UnsupportedVersion(version));
         }
         log::debug!("serprog: Interface version OK ({})", version);
 
-        // Query command map
-        serprog.info.cmdmap = serprog.query_cmdmap().await?;
-        serprog.auto_check = true;
+        // Query command map (before cmdmap is known)
+        let mut cmdmap = CommandMap::new();
+        send_raw_command(&mut transport, S_CMD_Q_CMDMAP, &[], &mut cmdmap.bitmap).await?;
+
+        let mut serprog = Self {
+            transport,
+            info: ProgrammerInfo {
+                cmdmap,
+                ..ProgrammerInfo::default()
+            },
+        };
 
         // Query bus types
         serprog.info.bustypes = serprog.query_bustype().await.unwrap_or(bus::NONSPI);
@@ -209,9 +246,9 @@ impl<T: Transport> Serprog<T> {
     /// Synchronize the protocol
     ///
     /// This brings the serial protocol to a known waiting-for-command state.
-    async fn synchronize(&mut self) -> Result<()> {
+    async fn synchronize_transport(transport: &mut T) -> Result<()> {
         // Try a simple test first
-        if self.test_sync().await? {
+        if Self::test_sync(transport).await? {
             return Ok(());
         }
 
@@ -219,14 +256,14 @@ impl<T: Transport> Serprog<T> {
 
         // Send 8 NOPs to reset the parser state
         let nops = [S_CMD_NOP; 8];
-        if !self.transport.write_nonblock(&nops, 1).await? {
+        if !transport.write_nonblock(&nops, 1).await? {
             return Err(SerprogError::SyncFailed);
         }
 
         // Drain any pending data
         let mut buf = [0u8; 512];
         for _ in 0..1024 {
-            let n = self.transport.read_nonblock(&mut buf, 10).await?;
+            let n = transport.read_nonblock(&mut buf, 10).await?;
             if n == 0 {
                 break;
             }
@@ -234,7 +271,7 @@ impl<T: Transport> Serprog<T> {
 
         // Try sync again up to 8 times
         for _ in 0..8 {
-            if self.test_sync().await? {
+            if Self::test_sync(transport).await? {
                 return Ok(());
             }
         }
@@ -245,37 +282,37 @@ impl<T: Transport> Serprog<T> {
     /// Test synchronization by sending SYNCNOP
     ///
     /// Returns true if synchronized, false if not.
-    async fn test_sync(&mut self) -> Result<bool> {
+    async fn test_sync(transport: &mut T) -> Result<bool> {
         // Send SYNCNOP
-        if !self.transport.write_nonblock(&[S_CMD_SYNCNOP], 1).await? {
+        if !transport.write_nonblock(&[S_CMD_SYNCNOP], 1).await? {
             return Err(SerprogError::IoError("Write failed".into()));
         }
 
         // Try to read NAK
         let mut c = [0u8];
         for _ in 0..10 {
-            let n = self.transport.read_nonblock(&mut c, 50).await?;
+            let n = transport.read_nonblock(&mut c, 50).await?;
             if n == 0 || c[0] != S_NAK {
                 continue;
             }
 
             // Got NAK, now expect ACK
-            let n = self.transport.read_nonblock(&mut c, 20).await?;
+            let n = transport.read_nonblock(&mut c, 20).await?;
             if n == 0 || c[0] != S_ACK {
                 continue;
             }
 
             // Send another SYNCNOP to confirm
-            if !self.transport.write_nonblock(&[S_CMD_SYNCNOP], 1).await? {
+            if !transport.write_nonblock(&[S_CMD_SYNCNOP], 1).await? {
                 return Err(SerprogError::IoError("Write failed".into()));
             }
 
-            let n = self.transport.read_nonblock(&mut c, 500).await?;
+            let n = transport.read_nonblock(&mut c, 500).await?;
             if n == 0 || c[0] != S_NAK {
                 return Ok(false);
             }
 
-            let n = self.transport.read_nonblock(&mut c, 100).await?;
+            let n = transport.read_nonblock(&mut c, 100).await?;
             if n == 0 || c[0] != S_ACK {
                 return Ok(false);
             }
@@ -286,43 +323,14 @@ impl<T: Transport> Serprog<T> {
         Ok(false)
     }
 
-    /// Execute a serprog command
+    /// Execute a serprog command (always validated against the queried `CommandMap`)
     async fn do_command(&mut self, cmd: u8, params: &[u8], ret_buf: &mut [u8]) -> Result<()> {
-        // Check command availability
-        if self.auto_check && !self.info.supports_cmd(cmd) {
+        if !self.info.supports_cmd(cmd) {
             log::debug!("serprog: Command 0x{:02X} not supported", cmd);
             return Err(SerprogError::CommandNotSupported(cmd));
         }
 
-        // Send command
-        self.transport.write(&[cmd]).await?;
-
-        // Send parameters
-        if !params.is_empty() {
-            self.transport.write(params).await?;
-        }
-
-        // Read response
-        let mut response = [0u8];
-        self.transport.read(&mut response).await?;
-
-        if response[0] == S_NAK {
-            return Err(SerprogError::Nak(cmd));
-        }
-
-        if response[0] != S_ACK {
-            return Err(SerprogError::InvalidResponse {
-                command: cmd,
-                response: response[0],
-            });
-        }
-
-        // Read return data
-        if !ret_buf.is_empty() {
-            self.transport.read(ret_buf).await?;
-        }
-
-        Ok(())
+        send_raw_command(&mut self.transport, cmd, params, ret_buf).await
     }
 
     /// Execute a command and return the result in a fixed-size array
@@ -330,30 +338,6 @@ impl<T: Transport> Serprog<T> {
         let mut buf = [0u8; N];
         self.do_command(cmd, &[], &mut buf).await?;
         Ok(buf)
-    }
-
-    /// Query interface version
-    async fn query_iface(&mut self) -> Result<u16> {
-        let mut buf = [0u8; 2];
-        // Don't use auto_check for Q_IFACE
-        let saved = self.auto_check;
-        self.auto_check = false;
-        let result = self.do_command(S_CMD_Q_IFACE, &[], &mut buf).await;
-        self.auto_check = saved;
-        result?;
-        Ok(u16::from_le_bytes(buf))
-    }
-
-    /// Query command map
-    async fn query_cmdmap(&mut self) -> Result<CommandMap> {
-        let mut cmdmap = CommandMap::new();
-        // Don't use auto_check for Q_CMDMAP
-        let saved = self.auto_check;
-        self.auto_check = false;
-        self.do_command(S_CMD_Q_CMDMAP, &[], &mut cmdmap.bitmap)
-            .await?;
-        self.auto_check = saved;
-        Ok(cmdmap)
     }
 
     /// Query bus type
