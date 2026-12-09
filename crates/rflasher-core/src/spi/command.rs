@@ -177,7 +177,8 @@ impl<'a> SpiCommand<'a> {
     /// Dummy cycles are clock cycles transferred over the address-phase lines
     /// (1 line for 1-1-x, 2 lines for 1-2-2, 4 lines for 1-4-4 / 4-4-4).
     pub fn dummy_bytes(&self) -> usize {
-        (u16::from(self.dummy_cycles) * u16::from(self.io_mode.addr_lines())).div_ceil(8) as usize
+        (u16::from(self.dummy_cycles) * u16::from(self.io_mode.addr_width().lanes())).div_ceil(8)
+            as usize
     }
 
     /// Calculate the total number of bytes to transfer (for timing/buffer allocation)
@@ -236,6 +237,16 @@ impl<'a> SpiCommand<'a> {
         offset
     }
 
+    /// Check that a 3-byte address fits in 24 bits (`Error::AddressOutOfBounds`).
+    pub fn validate(&self) -> crate::error::Result<()> {
+        match self.address {
+            SpiAddress::ThreeByte(addr) if addr > 0x00FF_FFFF => {
+                Err(crate::error::Error::AddressOutOfBounds)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Prepare a single-I/O outbound byte frame (`opcode + address + dummy + write_data`).
     ///
     /// Rejects non-single I/O modes (`Error::IoModeNotSupported`), 3-byte
@@ -246,11 +257,7 @@ impl<'a> SpiCommand<'a> {
         if self.io_mode != IoMode::Single {
             return Err(crate::error::Error::IoModeNotSupported);
         }
-        if let SpiAddress::ThreeByte(addr) = self.address
-            && addr > 0x00FF_FFFF
-        {
-            return Err(crate::error::Error::AddressOutOfBounds);
-        }
+        self.validate()?;
         if !self.dummy_cycles.is_multiple_of(8) {
             return Err(crate::error::Error::SpiTransferFailed);
         }

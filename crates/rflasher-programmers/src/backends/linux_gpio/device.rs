@@ -21,9 +21,9 @@ use gpiocdev::line::{Offset, Value};
 use gpiocdev::request::{Config, Request};
 
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
-use rflasher_core::programmer::bitbang::{self, BitbangDualIo, BitbangQuadIo, BitbangSpiMaster};
+use rflasher_core::programmer::bitbang::{self, BitbangPins, DataLines};
 use rflasher_core::programmer::{SpiFeatures, SpiMaster};
-use rflasher_core::spi::{IoMode, SpiCommand, check_io_mode_supported};
+use rflasher_core::spi::{SpiCommand, Width};
 
 /// GPIO line indices
 #[derive(Debug, Clone, Copy)]
@@ -121,32 +121,19 @@ impl LinuxGpioSpiConfig {
     }
 }
 
-/// Current I/O direction state for SPI data lines (MOSI/IO0, MISO/IO1, and optionally IO2/IO3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IoDirection {
-    /// Single-I/O mode: MOSI=output, MISO/(IO2/IO3)=input (matches `open()` hardware config).
-    Single,
-    /// Multi-I/O write phase: all data lines configured as outputs.
-    MultiOutput,
-    /// Multi-I/O read phase: all data lines configured as inputs.
-    MultiInput,
-}
-
-impl IoDirection {
-    /// Transition to `target`, invoking `apply` only on state change and updating
-    /// `self` only when `apply` succeeds.
-    fn transition<E>(
-        &mut self,
-        target: IoDirection,
-        apply: impl FnOnce(IoDirection) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        if *self == target {
-            return Ok(());
-        }
-        apply(target)?;
-        *self = target;
-        Ok(())
+/// Apply `target` through `apply` only on a state change, updating `current`
+/// only when `apply` succeeds so a failed reconfigure is retried next time.
+fn transition<E>(
+    current: &mut DataLines,
+    target: DataLines,
+    apply: impl FnOnce(DataLines) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    if *current == target {
+        return Ok(());
     }
+    apply(target)?;
+    *current = target;
+    Ok(())
 }
 
 /// Linux GPIO SPI programmer using bitbanging
@@ -154,8 +141,7 @@ impl IoDirection {
 /// This struct implements the `SpiMaster` trait for Linux systems using
 /// GPIO pins controlled via the gpiocdev crate (character device interface).
 ///
-/// It also implements `BitbangSpiMaster`, `BitbangDualIo`, and optionally
-/// `BitbangQuadIo` for multi-IO support.
+/// Dual I/O always works over MOSI/MISO; quad I/O needs IO2/IO3 wired.
 pub struct LinuxGpioSpi {
     /// GPIO line request handle for control lines (CS, SCK).
     ///
@@ -167,12 +153,12 @@ pub struct LinuxGpioSpi {
     data_request: Request,
     /// GPIO line offsets indexed by Line enum
     offsets: [Offset; MAX_LINES],
-    /// Number of I/O lines (2 for single/dual, 4 for quad)
-    io_lines: usize,
+    /// Widest phase the wiring carries
+    width: Width,
     /// Half-period delay in nanoseconds
     half_period_ns: u64,
     /// Current direction of SPI data lines
-    io_direction: IoDirection,
+    data_lines: DataLines,
 }
 
 impl LinuxGpioSpi {
@@ -196,12 +182,12 @@ impl LinuxGpioSpi {
         offsets[Line::Mosi as usize] = config.mosi;
         offsets[Line::Miso as usize] = config.miso;
 
-        let io_lines = if let (Some(io2), Some(io3)) = (config.io2, config.io3) {
+        let width = if let (Some(io2), Some(io3)) = (config.io2, config.io3) {
             offsets[Line::Io2 as usize] = io2;
             offsets[Line::Io3 as usize] = io3;
-            4
+            Width::Quad
         } else {
-            2
+            Width::Dual
         };
 
         // Request control lines (CS, SCK) separately so data-line reconfiguration
@@ -223,7 +209,7 @@ impl LinuxGpioSpi {
             .with_line(config.mosi)
             .as_output(Value::Inactive);
         data_config.with_line(config.miso).as_input();
-        if io_lines == 4 {
+        if width == Width::Quad {
             data_config.with_line(config.io2.unwrap()).as_input();
             data_config.with_line(config.io3.unwrap()).as_input();
         }
@@ -241,7 +227,7 @@ impl LinuxGpioSpi {
             config.sck,
             config.mosi,
             config.miso,
-            if io_lines == 4 {
+            if width == Width::Quad {
                 format!(", io2={}, io3={}", config.io2.unwrap(), config.io3.unwrap())
             } else {
                 String::new()
@@ -252,81 +238,39 @@ impl LinuxGpioSpi {
             ctrl_request,
             data_request,
             offsets,
-            io_lines,
+            width,
             half_period_ns: config.half_period_ns,
-            io_direction: IoDirection::Single,
+            data_lines: DataLines::Drive(Width::Single),
         })
     }
 
-    /// Perform an SPI transaction (single I/O mode)
-    fn spi_transaction(&mut self, write_data: &[u8], read_buf: &mut [u8]) -> CoreResult<()> {
-        self.configure_io(IoDirection::Single)?;
-
-        // Assert CS (active low)
-        BitbangSpiMaster::set_cs(self, true);
-
-        // Write phase
-        bitbang::single::write_bytes(self, write_data);
-
-        // Read phase
-        bitbang::single::read_bytes(self, read_buf);
-
-        // De-assert CS
-        self.deassert_cs();
-        Ok(())
-    }
-
-    /// De-assert CS with SCK low and half-period setup/hold delays.
-    fn deassert_cs(&mut self) {
-        BitbangSpiMaster::set_sck(self, false);
-        BitbangSpiMaster::half_period_delay(self);
-        BitbangSpiMaster::set_cs(self, false);
-        BitbangSpiMaster::half_period_delay(self);
+    /// GPIO line of data lane `lane` (IO0 is MOSI, IO1 is MISO)
+    fn lane(&self, lane: u8) -> Offset {
+        const LANES: [Line; 4] = [Line::Mosi, Line::Miso, Line::Io2, Line::Io3];
+        self.offsets[LANES[usize::from(lane)] as usize]
     }
 
     /// Build a `gpiocdev` line reconfiguration matching `target`.
-    fn direction_config(&self, target: IoDirection) -> Config {
+    fn direction_config(&self, target: DataLines) -> Config {
+        let driven = driven_lanes(target);
         let mut cfg = Config::default();
-        match target {
-            IoDirection::Single => {
-                cfg.with_line(self.offsets[Line::Mosi as usize])
-                    .as_output(Value::Inactive);
-                cfg.with_line(self.offsets[Line::Miso as usize]).as_input();
-                if self.io_lines == 4 {
-                    cfg.with_line(self.offsets[Line::Io2 as usize]).as_input();
-                    cfg.with_line(self.offsets[Line::Io3 as usize]).as_input();
-                }
-            }
-            IoDirection::MultiOutput => {
-                cfg.with_line(self.offsets[Line::Mosi as usize])
-                    .as_output(Value::Inactive);
-                cfg.with_line(self.offsets[Line::Miso as usize])
-                    .as_output(Value::Inactive);
-                if self.io_lines == 4 {
-                    cfg.with_line(self.offsets[Line::Io2 as usize])
-                        .as_output(Value::Inactive);
-                    cfg.with_line(self.offsets[Line::Io3 as usize])
-                        .as_output(Value::Inactive);
-                }
-            }
-            IoDirection::MultiInput => {
-                cfg.with_line(self.offsets[Line::Mosi as usize]).as_input();
-                cfg.with_line(self.offsets[Line::Miso as usize]).as_input();
-                if self.io_lines == 4 {
-                    cfg.with_line(self.offsets[Line::Io2 as usize]).as_input();
-                    cfg.with_line(self.offsets[Line::Io3 as usize]).as_input();
-                }
+        for lane in 0..self.width.lanes() {
+            let line = cfg.with_line(self.lane(lane));
+            if lane < driven {
+                line.as_output(Value::Inactive);
+            } else {
+                line.as_input();
             }
         }
         cfg
     }
 
-    /// Reconfigure the SPI data lines to `target`, leaving `io_direction`
+    /// Reconfigure the SPI data lines to `target`, leaving `data_lines`
     /// unchanged if the kernel rejects the reconfiguration.
-    fn configure_io(&mut self, target: IoDirection) -> CoreResult<()> {
+    fn configure_io(&mut self, target: DataLines) -> CoreResult<()> {
         let cfg = self.direction_config(target);
         let data_request = &self.data_request;
-        self.io_direction.transition(target, |_| {
+        transition(&mut self.data_lines, target, |_| {
             data_request.reconfigure(&cfg).map_err(|e| {
                 log::error!("Failed to configure I/O lines to {:?}: {}", target, e);
                 CoreError::ProgrammerError
@@ -334,263 +278,8 @@ impl LinuxGpioSpi {
         })
     }
 
-    /// Set dual I/O lines (IO0/IO1) values
-    ///
-    /// `io` bits: bit 0 -> IO0, bit 1 -> IO1
-    fn set_dual_io(&self, io: u8) {
-        let io0 = if io & 0x1 != 0 {
-            Value::Active
-        } else {
-            Value::Inactive
-        };
-        let io1 = if io & 0x2 != 0 {
-            Value::Active
-        } else {
-            Value::Inactive
-        };
-
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Mosi as usize], io0)
-        {
-            log::error!("Failed to set IO0: {}", e);
-        }
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Miso as usize], io1)
-        {
-            log::error!("Failed to set IO1: {}", e);
-        }
-    }
-
-    /// Get dual I/O lines (IO0/IO1) values
-    ///
-    /// Returns bits: bit 0 <- IO0, bit 1 <- IO1
-    fn get_dual_io(&self) -> u8 {
-        let mut result = 0u8;
-
-        if let Ok(Value::Active) = self.data_request.value(self.offsets[Line::Mosi as usize]) {
-            result |= 0x1;
-        }
-        if let Ok(Value::Active) = self.data_request.value(self.offsets[Line::Miso as usize]) {
-            result |= 0x2;
-        }
-
-        result
-    }
-
-    /// Set quad I/O lines (IO0/IO1/IO2/IO3) values
-    ///
-    /// `io` bits: bit 0 -> IO0, bit 1 -> IO1, bit 2 -> IO2, bit 3 -> IO3
-    fn set_quad_io(&self, io: u8) {
-        let vals = [
-            if io & 0x1 != 0 {
-                Value::Active
-            } else {
-                Value::Inactive
-            },
-            if io & 0x2 != 0 {
-                Value::Active
-            } else {
-                Value::Inactive
-            },
-            if io & 0x4 != 0 {
-                Value::Active
-            } else {
-                Value::Inactive
-            },
-            if io & 0x8 != 0 {
-                Value::Active
-            } else {
-                Value::Inactive
-            },
-        ];
-
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Mosi as usize], vals[0])
-        {
-            log::error!("Failed to set IO0: {}", e);
-        }
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Miso as usize], vals[1])
-        {
-            log::error!("Failed to set IO1: {}", e);
-        }
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Io2 as usize], vals[2])
-        {
-            log::error!("Failed to set IO2: {}", e);
-        }
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Io3 as usize], vals[3])
-        {
-            log::error!("Failed to set IO3: {}", e);
-        }
-    }
-
-    /// Get quad I/O lines (IO0/IO1/IO2/IO3) values
-    ///
-    /// Returns bits: bit 0 <- IO0, bit 1 <- IO1, bit 2 <- IO2, bit 3 <- IO3
-    fn get_quad_io(&self) -> u8 {
-        let mut result = 0u8;
-
-        if let Ok(Value::Active) = self.data_request.value(self.offsets[Line::Mosi as usize]) {
-            result |= 0x1;
-        }
-        if let Ok(Value::Active) = self.data_request.value(self.offsets[Line::Miso as usize]) {
-            result |= 0x2;
-        }
-        if let Ok(Value::Active) = self.data_request.value(self.offsets[Line::Io2 as usize]) {
-            result |= 0x4;
-        }
-        if let Ok(Value::Active) = self.data_request.value(self.offsets[Line::Io3 as usize]) {
-            result |= 0x8;
-        }
-
-        result
-    }
-
-    /// Check if this programmer has quad I/O capability
-    pub fn has_quad_io(&self) -> bool {
-        self.io_lines == 4
-    }
-
-    /// Execute an SPI command with multi-IO support
-    fn execute_multi_io(&mut self, cmd: &mut SpiCommand<'_>) -> CoreResult<()> {
-        check_io_mode_supported(cmd.io_mode, self.features())?;
-
-        // Build the header: opcode + address + dummy bytes
-        let header_len = cmd.header_len();
-        let mut header = vec![0u8; header_len];
-        cmd.encode_header(&mut header);
-
-        // Configure initial data-line directions before asserting CS so a failed
-        // reconfigure does not leave the chip selected.
-        let initial_dir = match cmd.io_mode {
-            IoMode::Qpi => IoDirection::MultiOutput,
-            _ => IoDirection::Single,
-        };
-        self.configure_io(initial_dir)?;
-
-        self.set_cs_active(true);
-
-        let result = (|| -> CoreResult<()> {
-            match cmd.io_mode {
-                IoMode::Single => {
-                    bitbang::single::write_bytes(self, &header);
-                    bitbang::single::write_bytes(self, cmd.write_data);
-                    bitbang::single::read_bytes(self, cmd.read_buf);
-                }
-                IoMode::DualOut => {
-                    // 1-1-2: Opcode+address single, data dual (read only)
-                    bitbang::single::write_bytes(self, &header);
-                    bitbang::single::write_bytes(self, cmd.write_data);
-                    self.configure_io(IoDirection::MultiInput)?;
-                    bitbang::dual::read_bytes(self, cmd.read_buf);
-                }
-                IoMode::DualIo => {
-                    // 1-2-2: Opcode single, address+data dual
-                    if !header.is_empty() {
-                        bitbang::single::write_byte(self, header[0]); // opcode
-                    }
-                    self.configure_io(IoDirection::MultiOutput)?;
-                    bitbang::dual::write_bytes(self, &header[1..]); // address + dummy
-                    bitbang::dual::write_bytes(self, cmd.write_data);
-                    self.configure_io(IoDirection::MultiInput)?;
-                    bitbang::dual::read_bytes(self, cmd.read_buf);
-                }
-                IoMode::QuadOut => {
-                    // 1-1-4: Opcode+address single, data quad (read only)
-                    bitbang::single::write_bytes(self, &header);
-                    bitbang::single::write_bytes(self, cmd.write_data);
-                    self.configure_io(IoDirection::MultiInput)?;
-                    bitbang::quad::read_bytes(self, cmd.read_buf);
-                }
-                IoMode::QuadIo => {
-                    // 1-4-4: Opcode single, address+data quad
-                    if !header.is_empty() {
-                        bitbang::single::write_byte(self, header[0]); // opcode
-                    }
-                    self.configure_io(IoDirection::MultiOutput)?;
-                    bitbang::quad::write_bytes(self, &header[1..]); // address + dummy
-                    bitbang::quad::write_bytes(self, cmd.write_data);
-                    self.configure_io(IoDirection::MultiInput)?;
-                    bitbang::quad::read_bytes(self, cmd.read_buf);
-                }
-                IoMode::Qpi => {
-                    // 4-4-4: Everything quad
-                    bitbang::quad::write_bytes(self, &header);
-                    bitbang::quad::write_bytes(self, cmd.write_data);
-                    self.configure_io(IoDirection::MultiInput)?;
-                    bitbang::quad::read_bytes(self, cmd.read_buf);
-                }
-            }
-            Ok(())
-        })();
-
-        // Always deassert CS even if a mid-transaction reconfigure failed.
-        self.deassert_cs();
-
-        result
-    }
-
-    /// Set CS with clearer semantics (true = chip active)
-    #[inline]
-    fn set_cs_active(&mut self, active: bool) {
-        BitbangSpiMaster::set_cs(self, active);
-    }
-}
-
-// Implement BitbangSpiMaster trait
-impl BitbangSpiMaster for LinuxGpioSpi {
-    fn set_cs(&mut self, active: bool) {
-        // CS is active low
-        let value = if active {
-            Value::Inactive
-        } else {
-            Value::Active
-        };
-        if let Err(e) = self
-            .ctrl_request
-            .set_value(self.offsets[Line::Cs as usize], value)
-        {
-            log::error!("Failed to set CS: {}", e);
-        }
-    }
-
-    fn set_sck(&mut self, high: bool) {
-        let value = if high { Value::Active } else { Value::Inactive };
-        if let Err(e) = self
-            .ctrl_request
-            .set_value(self.offsets[Line::Sck as usize], value)
-        {
-            log::error!("Failed to set SCK: {}", e);
-        }
-    }
-
-    fn set_mosi(&mut self, high: bool) {
-        let value = if high { Value::Active } else { Value::Inactive };
-        if let Err(e) = self
-            .data_request
-            .set_value(self.offsets[Line::Mosi as usize], value)
-        {
-            log::error!("Failed to set MOSI: {}", e);
-        }
-    }
-
-    fn get_miso(&self) -> bool {
-        match self.data_request.value(self.offsets[Line::Miso as usize]) {
-            Ok(Value::Active) => true,
-            Ok(Value::Inactive) => false,
-            Err(e) => {
-                log::error!("Failed to get MISO: {}", e);
-                false
-            }
-        }
+    fn set_ctrl(&self, line: Line, high: bool) -> CoreResult<()> {
+        set(&self.ctrl_request, self.offsets[line as usize], high)
     }
 
     fn half_period_delay(&self) {
@@ -600,64 +289,79 @@ impl BitbangSpiMaster for LinuxGpioSpi {
     }
 }
 
-// Implement BitbangDualIo trait (always available since we have at least IO0/IO1)
-impl BitbangDualIo for LinuxGpioSpi {
-    fn set_sck_set_dual_io(&mut self, sck: bool, io: u8) {
-        // Ensure we're in output mode
-        let _ = self.configure_io(IoDirection::MultiOutput);
-
-        BitbangSpiMaster::set_sck(self, sck);
-        self.set_dual_io(io);
-    }
-
-    fn set_sck_get_dual_io(&mut self, sck: bool) -> u8 {
-        BitbangSpiMaster::set_sck(self, sck);
-        self.get_dual_io()
-    }
-
-    fn set_idle_io(&mut self) {
-        let _ = self.configure_io(IoDirection::MultiInput);
+/// Lanes the master drives in `lines`, counted from IO0
+fn driven_lanes(lines: DataLines) -> u8 {
+    match lines {
+        DataLines::Drive(width) => width.lanes(),
+        DataLines::Release => 0,
     }
 }
 
-// Implement BitbangQuadIo trait (conditionally, only if we have IO2/IO3)
-// Note: We implement it unconditionally but the quad methods will log warnings
-// if called without quad pins configured
-impl BitbangQuadIo for LinuxGpioSpi {
-    fn set_sck_set_quad_io(&mut self, sck: bool, io: u8) {
-        if self.io_lines != 4 {
-            log::warn!("set_sck_set_quad_io called but quad I/O not configured");
-            return;
-        }
+fn set(request: &Request, offset: Offset, high: bool) -> CoreResult<()> {
+    let value = if high { Value::Active } else { Value::Inactive };
+    request.set_value(offset, value).map(|_| ()).map_err(|e| {
+        log::error!("Failed to set GPIO line {offset}: {e}");
+        CoreError::ProgrammerError
+    })
+}
 
-        // Ensure we're in output mode
-        let _ = self.configure_io(IoDirection::MultiOutput);
-
-        BitbangSpiMaster::set_sck(self, sck);
-        self.set_quad_io(io);
+impl BitbangPins for LinuxGpioSpi {
+    fn width(&self) -> Width {
+        self.width
     }
 
-    fn set_sck_get_quad_io(&mut self, sck: bool) -> u8 {
-        if self.io_lines != 4 {
-            log::warn!("set_sck_get_quad_io called but quad I/O not configured");
-            return 0;
-        }
+    fn select(&mut self) -> CoreResult<()> {
+        // CS# is active low
+        self.set_ctrl(Line::Cs, false)
+    }
 
-        BitbangSpiMaster::set_sck(self, sck);
-        self.get_quad_io()
+    fn deselect(&mut self) -> CoreResult<()> {
+        self.set_ctrl(Line::Sck, false)?;
+        self.half_period_delay();
+        self.set_ctrl(Line::Cs, true)?;
+        self.half_period_delay();
+        Ok(())
+    }
+
+    fn set_lines(&mut self, lines: DataLines) -> CoreResult<()> {
+        self.configure_io(lines)
+    }
+
+    fn clock_out(&mut self, io: u8) -> CoreResult<()> {
+        self.set_ctrl(Line::Sck, false)?;
+        for lane in 0..driven_lanes(self.data_lines) {
+            set(&self.data_request, self.lane(lane), io >> lane & 1 != 0)?;
+        }
+        self.half_period_delay();
+        self.set_ctrl(Line::Sck, true)?;
+        self.half_period_delay();
+        Ok(())
+    }
+
+    fn clock_in(&mut self) -> CoreResult<u8> {
+        self.set_ctrl(Line::Sck, false)?;
+        self.half_period_delay();
+        self.set_ctrl(Line::Sck, true)?;
+        // Lanes that are not wired read high, like their pull-ups.
+        let mut io = 0xf & !self.width.mask();
+        for lane in 0..self.width.lanes() {
+            match self.data_request.value(self.lane(lane)) {
+                Ok(Value::Active) => io |= 1 << lane,
+                Ok(Value::Inactive) => {}
+                Err(e) => {
+                    log::error!("Failed to read IO{lane}: {e}");
+                    return Err(CoreError::ProgrammerError);
+                }
+            }
+        }
+        self.half_period_delay();
+        Ok(io)
     }
 }
 
 impl SpiMaster for LinuxGpioSpi {
     fn features(&self) -> SpiFeatures {
-        // Bitbang supports 4-byte addressing (done in software)
-        // Dual I/O is always available (IO0/IO1 = MOSI/MISO)
-        // Quad I/O only if io2/io3 pins are configured
-        let mut features = SpiFeatures::FOUR_BYTE_ADDR | SpiFeatures::DUAL;
-        if self.io_lines == 4 {
-            features |= SpiFeatures::QUAD | SpiFeatures::QPI;
-        }
-        features
+        bitbang::features(self.width)
     }
 
     fn max_read_len(&self) -> usize {
@@ -671,16 +375,7 @@ impl SpiMaster for LinuxGpioSpi {
     }
 
     async fn execute(&mut self, cmd: &mut SpiCommand<'_>) -> CoreResult<()> {
-        // Use multi-IO execution if the command requests it
-        if cmd.io_mode != IoMode::Single {
-            return self.execute_multi_io(cmd);
-        }
-
-        // Fast path for single I/O mode (most common case)
-        let write_data = cmd.single_io_frame()?;
-
-        // Perform SPI transfer
-        self.spi_transaction(&write_data, cmd.read_buf)
+        bitbang::execute(self, cmd)
     }
 
     async fn delay_us(&mut self, us: u32) {
@@ -837,49 +532,49 @@ mod tests {
 
     #[test]
     fn io_direction_transitions_track_hardware_state_and_preserve_state_on_error() {
-        let mut dir = IoDirection::Single;
+        let mut dir = DataLines::Drive(Width::Single);
         let mut reconfigs = Vec::new();
 
         // Already in Single: no-op.
-        dir.transition(IoDirection::Single, |target| {
+        transition(&mut dir, DataLines::Drive(Width::Single), |target| {
             reconfigs.push(target);
             Ok::<(), ()>(())
         })
         .unwrap();
         assert!(reconfigs.is_empty());
 
-        // Single -> MultiInput must actually reconfigure (MOSI changes from output to input).
-        dir.transition(IoDirection::MultiInput, |target| {
+        // Single -> Release must actually reconfigure (MOSI changes from output to input).
+        transition(&mut dir, DataLines::Release, |target| {
             reconfigs.push(target);
             Ok::<(), ()>(())
         })
         .unwrap();
-        assert_eq!(dir, IoDirection::MultiInput);
-        assert_eq!(reconfigs, vec![IoDirection::MultiInput]);
+        assert_eq!(dir, DataLines::Release);
+        assert_eq!(reconfigs, vec![DataLines::Release]);
 
-        // Failed transition back to Single must leave state at MultiInput so a retry runs.
+        // Failed transition back to Single must leave state at Release so a retry runs.
         assert!(
-            dir.transition(IoDirection::Single, |target| {
+            transition(&mut dir, DataLines::Drive(Width::Single), |target| {
                 reconfigs.push(target);
                 Err::<(), _>(())
             })
             .is_err()
         );
-        assert_eq!(dir, IoDirection::MultiInput);
+        assert_eq!(dir, DataLines::Release);
 
         // Retry succeeds and restores Single mode.
-        dir.transition(IoDirection::Single, |target| {
+        transition(&mut dir, DataLines::Drive(Width::Single), |target| {
             reconfigs.push(target);
             Ok::<(), ()>(())
         })
         .unwrap();
-        assert_eq!(dir, IoDirection::Single);
+        assert_eq!(dir, DataLines::Drive(Width::Single));
         assert_eq!(
             reconfigs,
             vec![
-                IoDirection::MultiInput,
-                IoDirection::Single,
-                IoDirection::Single
+                DataLines::Release,
+                DataLines::Drive(Width::Single),
+                DataLines::Drive(Width::Single)
             ]
         );
     }
