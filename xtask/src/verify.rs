@@ -348,6 +348,18 @@ fn run_miri(root: &Path) -> Result<(), String> {
             "pci::",
             "amd_pci::",
             "amd_enable::",
+            "amd_sb600spi::",
+            "amd_spi100::tests::fifo_",
+            "amd_spi100::tests::reserved_",
+            "amd_spi100::tests::partial_",
+            "amd_spi100::tests::sfdp_",
+            "ichspi::tests::init_",
+            "ichspi::tests::configuration_wait_polls_hardware_sequencer_without_status_writes",
+            // Skip the two 4 MiB fake-flash tests (sound, but ~50s each under Miri).
+            "--skip",
+            "rom_protect_translation_and_enforcement",
+            "--skip",
+            "spi25_erase_write_read_roundtrip_and_4ba_rejection",
         ],
     ];
 

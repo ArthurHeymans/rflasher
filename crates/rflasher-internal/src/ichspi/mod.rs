@@ -45,12 +45,12 @@ use spibar::intel_config_function;
 use spibar::uses_silvermont_sbase;
 pub(crate) use spibar::{intel_config_bdf, is_visible_spi_id};
 
-#[cfg(all(feature = "std", not(target_os = "uefi")))]
+#[cfg(all(feature = "std", not(target_os = "uefi"), not(miri)))]
 struct Deadline {
     end: std::time::Instant,
 }
 
-#[cfg(all(feature = "std", not(target_os = "uefi")))]
+#[cfg(all(feature = "std", not(target_os = "uefi"), not(miri)))]
 impl Deadline {
     fn new(timeout_us: u32) -> Self {
         Self {
@@ -68,17 +68,20 @@ impl Deadline {
     }
 }
 
-#[cfg(any(not(feature = "std"), target_os = "uefi"))]
+#[cfg(any(not(feature = "std"), target_os = "uefi", miri))]
 struct Deadline {
     remaining_us: u32,
 }
 
-#[cfg(any(not(feature = "std"), target_os = "uefi"))]
+#[cfg(any(not(feature = "std"), target_os = "uefi", miri))]
 impl Deadline {
     fn new(timeout_us: u32) -> Self {
-        Self {
-            remaining_us: timeout_us,
-        }
+        // Cap synthetic deadline steps under Miri so busy-wait tests stay fast.
+        #[cfg(miri)]
+        let remaining_us = timeout_us.min(128);
+        #[cfg(not(miri))]
+        let remaining_us = timeout_us;
+        Self { remaining_us }
     }
 
     fn expired(&self) -> bool {
