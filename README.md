@@ -87,6 +87,7 @@ When several connected USB programmers match the `-p` specification, rflasher li
 | `linux_mtd` | `dev=` | `rflasher read -p linux_mtd:dev=0 backup.bin` |
 | `sunxi_fel` | — | `rflasher probe -p sunxi_fel` (Allwinner SoC in FEL mode) |
 | `dummy` | — | in-memory flash emulator for testing |
+| `remote_bitbang_spi` | `ip=` | pin-level SPI over TCP with dual/quad I/O, e.g. against a simulated flash: `rflasher probe -p remote_bitbang_spi:ip=127.0.0.1:5347` |
 
 Run `rflasher <command> --help` or see the man page for the full option list.
 

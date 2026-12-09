@@ -117,6 +117,8 @@ pub enum Transport {
     SerialOrTcp,
     /// A kernel device node (`/dev/...`); native only.
     LinuxDevice,
+    /// A TCP endpoint; native only.
+    Tcp,
     /// Chipset-internal controller; native only.
     Internal,
     /// No transport selection (in-memory).
@@ -280,6 +282,16 @@ pub fn available_programmers() -> Vec<ProgrammerInfo> {
         transport: Transport::SerialOrTcp,
         options: crate::serprog::schema::OPTIONS,
         validate: crate::serprog::schema::validate_options,
+    });
+
+    #[cfg(feature = "remote-bitbang")]
+    programmers.push(ProgrammerInfo {
+        name: "remote_bitbang_spi",
+        aliases: &["remote-bitbang-spi", "remote_bitbang", "remote-bitbang"],
+        description: "Pin-level SPI over TCP, e.g. a simulated flash",
+        transport: Transport::Tcp,
+        options: crate::remote_bitbang::schema::OPTIONS,
+        validate: crate::remote_bitbang::schema::validate_options,
     });
 
     #[cfg(any(feature = "ftdi", feature = "ftdi-wasm"))]
@@ -588,6 +600,7 @@ mod schema_tests {
             ],
             "linux_mtd" => vec![("dev", "0")],
             "linux_spi" => vec![("dev", "/dev/spidev0.0")],
+            "remote_bitbang_spi" => vec![("ip", "127.0.0.1:5347")],
             _ => Vec::new(),
         }
     }
@@ -700,6 +713,9 @@ mod schema_tests {
                     }
                     OptionKind::Text if info.name == "ati_spi" && spec.key == "pci" => {
                         values.push("0000:03:00.0".to_string());
+                    }
+                    OptionKind::Text if info.name == "remote_bitbang_spi" => {
+                        values.push("[::1]:5347".to_string());
                     }
                     _ => values.push(sample_value(&spec.kind)),
                 }

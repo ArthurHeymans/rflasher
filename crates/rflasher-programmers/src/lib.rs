@@ -48,6 +48,9 @@ pub mod linux_spi;
 #[cfg(feature = "raiden")]
 #[path = "backends/raiden/mod.rs"]
 pub mod raiden;
+#[cfg(feature = "remote-bitbang")]
+#[path = "backends/remote_bitbang/mod.rs"]
+pub mod remote_bitbang;
 #[cfg(feature = "serprog")]
 #[path = "backends/serprog/mod.rs"]
 pub mod serprog;
