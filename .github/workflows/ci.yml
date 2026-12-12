@@ -46,13 +46,21 @@ jobs:
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          workspaces: |
+            .
+            validation
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libudev-dev
       - name: Run tests
         run: cargo xtask verify test
+      - name: Exercise Intel and AMD controllers against femu
+        run: cargo xtask verify femu
 
   build:
     name: Build
