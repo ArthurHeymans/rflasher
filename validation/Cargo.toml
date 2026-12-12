@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "rflasher-validation"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dependencies]
+rflasher-core = { path = "../crates/rflasher-core" }
+
+[dev-dependencies]
+femu-bus = { git = "https://github.com/ArthurHeymans/femu", rev = "7fc5f5d041854c5fe3e0d6ac156a86c88d6d2aab" }
+femu-pci = { git = "https://github.com/ArthurHeymans/femu", rev = "7fc5f5d041854c5fe3e0d6ac156a86c88d6d2aab" }
+femu-spi = { git = "https://github.com/ArthurHeymans/femu", rev = "7fc5f5d041854c5fe3e0d6ac156a86c88d6d2aab" }
+futures-lite = "2"
+rflasher-internal = { path = "../crates/rflasher-internal" }
+rflasher-chips = { path = "../crates/rflasher-chips", features = ["static-chips"] }
+rflasher-pci = { path = "../crates/rflasher-pci" }
