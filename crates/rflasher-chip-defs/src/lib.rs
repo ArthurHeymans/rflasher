@@ -319,6 +319,25 @@ impl VendorDef {
             if chip.page_size == 0 {
                 return Err(format!("Chip {} has page_size of 0", chip.name));
             }
+            let f = &chip.features;
+            if total_size > 1 << 24
+                && !(f.four_byte_enter
+                    || f.four_byte_enter_wren
+                    || f.four_byte_enter_ear7
+                    || f.ext_addr_reg_c5c8
+                    || f.ext_addr_reg_1716)
+            {
+                let native_erase = chip
+                    .erase_blocks
+                    .iter()
+                    .any(|eb| eb.opcode_4b.is_some() && !matches!(eb.opcode, 0x60 | 0x62 | 0xc7));
+                if !(f.four_byte_read && f.four_byte_program && native_erase) {
+                    return Err(format!(
+                        "Chip {} needs mode entry, a bank register or native read, program and erase instructions above 16 MiB",
+                        chip.name
+                    ));
+                }
+            }
             for eb in &chip.erase_blocks {
                 let mut erase_total = 0u32;
                 for region in &eb.regions {
