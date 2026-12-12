@@ -12,6 +12,53 @@ use crate::protocol;
 use crate::spi::opcodes;
 
 #[test]
+fn catalog_addressing_and_erase_plans_cover_the_last_byte() {
+    let db = rflasher_chips::ChipDatabase::new();
+    assert!(!db.is_empty());
+    for chip in db.iter() {
+        let size = chip.total_size;
+        let blocks = chip.erase_blocks();
+        let f = chip.features;
+        if size > 1 << 24
+            && !f.supports_4ba_mode_switch()
+            && !f.supports_extended_address_register()
+        {
+            assert!(
+                f.supports_4ba_read(),
+                "{} cannot read above 16 MiB",
+                chip.name()
+            );
+            assert!(
+                f.supports_4ba_program(),
+                "{} cannot program above 16 MiB",
+                chip.name()
+            );
+        }
+        if !blocks.iter().any(|b| !b.is_chip_erase() && b.is_uniform()) {
+            continue;
+        }
+        for addr in [0, size - 1] {
+            let plan = plan_optimal_erase_region(blocks, size, addr, addr)
+                .unwrap_or_else(|e| panic!("{} at {addr:#x}: {e:?}", chip.name()));
+            assert_eq!(plan.len(), 1, "{} at {addr:#x}", chip.name());
+            let op = &plan[0];
+            let end = op.start.checked_add(op.size).unwrap();
+            assert!(
+                op.start <= addr && addr < end && end <= size,
+                "{} at {addr:#x}",
+                chip.name()
+            );
+            assert_eq!(
+                op.erase_block.block_size_at_boundary(op.start),
+                Some(op.size),
+                "{}",
+                chip.name()
+            );
+        }
+    }
+}
+
+#[test]
 fn bundled_common_jedec_collisions_resolve_to_safe_profiles() {
     let db = rflasher_chips::ChipDatabase::new();
     for (manufacturer, device) in [

@@ -470,7 +470,7 @@ mod tests {
             vendors: vec![vendor],
         };
         assert!(
-            matches!(db.validate(), Err(Error::Validation(msg)) if msg.contains("no chip-erase block"))
+            matches!(db.validate(), Err(Error::Validation(msg)) if msg.contains("erase opcode"))
         );
     }
 
