@@ -4,6 +4,8 @@
 //! I/O modes, and standard JEDEC opcodes.
 
 mod address;
+mod transfer;
+pub use transfer::{TransferRange, WireAddress};
 mod command;
 mod io_mode;
 pub mod opcodes;
