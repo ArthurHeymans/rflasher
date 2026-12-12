@@ -319,10 +319,15 @@ impl VendorDef {
             if chip.page_size == 0 {
                 return Err(format!("Chip {} has page_size of 0", chip.name));
             }
-            let mut has_chip_erase = false;
             for eb in &chip.erase_blocks {
                 let mut erase_total = 0u32;
                 for region in &eb.regions {
+                    if region.size.checked_bytes() == Some(0) || region.count == 0 {
+                        return Err(format!(
+                            "Chip {} has an empty erase region for opcode {:#04x}",
+                            chip.name, eb.opcode
+                        ));
+                    }
                     let bytes = region
                         .size
                         .checked_bytes()
@@ -336,13 +341,12 @@ impl VendorDef {
                         })?;
                     erase_total = bytes;
                 }
-                has_chip_erase |= erase_total == total_size;
-            }
-            if !has_chip_erase {
-                return Err(format!(
-                    "Chip {} has no chip-erase block (size {} not found in erase_blocks)",
-                    chip.name, total_size
-                ));
+                if erase_total != total_size {
+                    return Err(format!(
+                        "Chip {} erase opcode {:#04x} covers {erase_total} bytes, expected {total_size}",
+                        chip.name, eb.opcode
+                    ));
+                }
             }
         }
 
@@ -454,12 +458,16 @@ mod tests {
         assert!(vendor.validate().unwrap_err().contains("more than once"));
         vendor.chips.pop();
 
+        // A second, valid eraser must not hide an incomplete one.
+        let mut other = vendor.chips[0].erase_blocks[0].clone();
+        other.opcode = 0xd8;
+        vendor.chips[0].erase_blocks.push(other);
         vendor.chips[0].erase_blocks[0].regions[0].count = 1;
         assert!(
             vendor
                 .validate()
                 .unwrap_err()
-                .contains("no chip-erase block")
+                .contains("covers 4096 bytes, expected 8192")
         );
 
         vendor.chips[0].erase_blocks[0].regions[0].count = u32::MAX;
