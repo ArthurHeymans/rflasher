@@ -174,12 +174,23 @@ struct HwseqData {
     only_4k: bool,
     /// HSFC FCYCLE field mask (differs between ICH9 and PCH100+)
     hsfc_fcycle: u16,
-    /// Size of flash component 0
-    #[allow(dead_code)]
-    size_comp0: u32,
-    /// Size of flash component 1
-    #[allow(dead_code)]
-    size_comp1: u32,
+    /// Flash descriptor selector. Its data register immediately follows it.
+    fdoc: usize,
+}
+
+impl HwseqData {
+    const ICH9: Self = Self {
+        addr_mask: ICH9_FADDR_FLA,
+        only_4k: false,
+        hsfc_fcycle: HSFC_FCYCLE,
+        fdoc: 0xb0,
+    };
+    const PCH100: Self = Self {
+        addr_mask: PCH100_FADDR_FLA,
+        only_4k: true,
+        hsfc_fcycle: PCH100_HSFC_FCYCLE,
+        fdoc: 0xb4,
+    };
 }
 
 /// Erase size of every PCH100+ hardware-sequencing cycle
@@ -486,13 +497,7 @@ impl<H: HostAccess> IchSpiController<H> {
                     optype: PCH100_REG_OPTYPE,
                     opmenu: PCH100_REG_OPMENU,
                 },
-                HwseqData {
-                    addr_mask: PCH100_FADDR_FLA,
-                    only_4k: true,
-                    hsfc_fcycle: PCH100_HSFC_FCYCLE,
-                    size_comp0: 0,
-                    size_comp1: 0,
-                },
+                HwseqData::PCH100,
             )
         } else {
             (
@@ -502,13 +507,7 @@ impl<H: HostAccess> IchSpiController<H> {
                     optype: ICH9_REG_OPTYPE,
                     opmenu: ICH9_REG_OPMENU,
                 },
-                HwseqData {
-                    addr_mask: ICH9_FADDR_FLA,
-                    only_4k: false,
-                    hsfc_fcycle: HSFC_FCYCLE,
-                    size_comp0: 0,
-                    size_comp1: 0,
-                },
+                HwseqData::ICH9,
             )
         };
 
