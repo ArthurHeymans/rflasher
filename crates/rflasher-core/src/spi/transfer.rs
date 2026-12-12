@@ -13,11 +13,14 @@ pub struct TransferRange {
 /// An address within a validated transfer, never an addressless command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireAddress {
+    /// Address within one 16 MiB window.
     ThreeByte(Addr24),
+    /// Full 32-bit wire address.
     FourByte(u32),
 }
 
 impl WireAddress {
+    /// Numeric address for page alignment calculations.
     pub fn value(self) -> u32 {
         match self {
             Self::ThreeByte(a) => a.get(),
@@ -25,6 +28,8 @@ impl WireAddress {
         }
     }
 
+    /// Write the big-endian address into a buffer with space for its width.
+    /// Returns the number of bytes written.
     pub fn encode(self, buf: &mut [u8]) -> usize {
         match self {
             Self::ThreeByte(a) => SpiAddress::ThreeByte(a),
