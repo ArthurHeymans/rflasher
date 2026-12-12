@@ -1,4 +1,5 @@
 use super::*;
+use femu_bus::{Device, Width};
 
 #[test]
 fn every_failed_update_cycle_is_reported_and_configuration_restored() {
@@ -7,7 +8,10 @@ fn every_failed_update_cycle_is_reported_and_configuration_restored() {
         let before = flash.snapshot(0, flash.len());
         let mut config = IntelSpiConfig::pch100_hidden();
         config.cycle_delay_ns = 0;
-        let (spi, mut device) = open(config, &flash);
+        config.flockdn = false;
+        let protected = ProtectedRange::new(0x10000, 0x10fff, false, true);
+        config.protected_ranges[0] = protected;
+        let (mut spi, mut device) = open(config, &flash);
         let start = spi.stats().hw_cycles;
         if let Some(i) = fail_after {
             spi.fail_hw_cycle_after(i);
@@ -25,6 +29,7 @@ fn every_failed_update_cycle_is_reported_and_configuration_restored() {
             "failure at {fail_after:?}"
         );
         assert_eq!(spi.bios_cntl(), 0);
+        assert_eq!(spi.read(0x84, Width::B4), u64::from(protected.encode()));
         let after = flash.snapshot(0, flash.len());
         assert!(after[..0x10000] == before[..0x10000]);
         assert!(after[0x11000..] == before[0x11000..]);
@@ -34,6 +39,7 @@ fn every_failed_update_cycle_is_reported_and_configuration_restored() {
         spi.stats().hw_cycles - start
     };
     let cycles = run(None);
+    eprintln!("Replaying {cycles} hardware cycles");
     assert!(cycles > 0);
     for i in 0..cycles {
         run(Some(i));
