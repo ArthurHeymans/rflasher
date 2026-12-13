@@ -175,6 +175,7 @@ fn guess_ifd_generation(flmap1: u32, flmap2: u32, flumap1: u32) -> IfdGeneration
     let msl = (flmap2 >> 8) & 0xff;
     let iccriba = (flmap2 >> 16) & 0xff;
     let mdtba = flumap1 >> 24;
+    let compact = iccriba < 0x31 && fmsba < 0x30;
 
     if iccriba == 0 {
         if isl <= 16 {
@@ -190,8 +191,13 @@ fn guess_ifd_generation(flmap1: u32, flmap2: u32, flumap1: u32) -> IfdGeneration
             // compatible by flashprog.
             IfdGeneration::SixteenRegions
         }
-    } else if mdtba == 0 {
-        if iccriba < 0x31 && fmsba < 0x30 {
+    } else if mdtba == 0
+        // Cougar Point images can leave the entire upper map erased. The
+        // compact component/strap layout predates MDTBA. Reading sixteen
+        // regions here consumes FLMSTR entries as if they were FLREGs.
+        || (mdtba == 0xff && compact && msl <= 1 && isl <= 21)
+    {
+        if compact {
             if (msl == 0 && isl <= 17) || (msl <= 1 && isl <= 18) {
                 IfdGeneration::Legacy
             } else {
@@ -436,6 +442,15 @@ mod tests {
         }
 
         data
+    }
+
+    #[test]
+    fn erased_upper_map_on_cougar_point_does_not_extend_the_region_table() {
+        // FLMAP1, FLMAP2 and FLUMAP1 observed on a ThinkPad X220, 8 MiB.
+        assert_eq!(
+            guess_ifd_generation(0x1210_0206, 0x0001_0020, u32::MAX),
+            IfdGeneration::Legacy
+        );
     }
 
     #[test]

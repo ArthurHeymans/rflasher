@@ -33,13 +33,7 @@ fn test_controller() -> IchSpiController<FakeHost> {
             optype: ICH7_REG_OPTYPE,
             opmenu: ICH7_REG_OPMENU,
         },
-        hwseq: HwseqData {
-            addr_mask: PCH100_FADDR_FLA,
-            only_4k: true,
-            hsfc_fcycle: PCH100_HSFC_FCYCLE,
-            size_comp0: 0,
-            size_comp1: 0,
-        },
+        hwseq: HwseqData::PCH100,
         opcodes: None,
         pending_preop: None,
         rdsr2: false,
@@ -693,7 +687,7 @@ fn descriptor_densities_and_controller_limits() {
     assert!(c.descriptor_flash_size().is_err()); // 128 MiB > SPI limit
 
     c.generation = IchChipset::BayTrail;
-    c.hwseq.addr_mask = ICH9_FADDR_FLA;
+    c.hwseq = HwseqData::ICH9;
     c.spibar
         .set_descriptor(0xb0, 0x0ff0_a55a, 1 << 8, 4 | (5 << 3));
     assert_eq!(c.descriptor_flash_size().unwrap(), Some(24 << 20));
@@ -788,13 +782,7 @@ fn ich9_controller(low: u16, high: u16, fpb: u32) -> IchSpiController<FakeHost> 
         .host
         .set_config32(controller.config_bdf, PCI_REG_BIOS_CNTL as u16, 0);
     controller.generation = IchChipset::Ich9;
-    controller.hwseq = HwseqData {
-        addr_mask: ICH9_FADDR_FLA,
-        only_4k: false,
-        hsfc_fcycle: HSFC_FCYCLE,
-        size_comp0: 0,
-        size_comp1: 0,
-    };
+    controller.hwseq = HwseqData::ICH9;
     controller.spibar.set_berase(low, high);
     controller.spibar.set32(ICH9_REG_FPB, fpb);
     controller

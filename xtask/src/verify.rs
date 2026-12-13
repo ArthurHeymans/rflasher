@@ -27,9 +27,19 @@ pub enum VerifyTarget {
     Package,
     /// Run Miri on pure-Rust and unsafe-bearing crates (requires nightly + miri)
     Miri,
+    /// Compare production Intel and AMD drivers against femu.
+    Femu,
+    /// Check all generated chip profiles and boundary erase plans.
+    Catalog,
+    /// Run smart-write, protection and parser properties.
+    Properties,
+    /// Run historical regression checks, including femu.
+    Regression,
+    /// Prove bulk address arithmetic (requires cargo-kani).
+    Kani,
     /// Fast local loop: fmt + clippy + test
     Fast,
-    /// Full verification: fast + no-std + wasm + package + miri
+    /// Full verification: fast + femu + no-std + wasm + package + miri
     Full,
 }
 
@@ -43,6 +53,29 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::Wasm => run_wasm(&root),
         VerifyTarget::Package => run_package(&root),
         VerifyTarget::Miri => run_miri(&root),
+        VerifyTarget::Femu => run_femu(&root),
+        VerifyTarget::Catalog => run_catalog(&root),
+        VerifyTarget::Properties => run_properties(&root),
+        VerifyTarget::Regression => {
+            run_catalog(&root)?;
+            run_properties(&root)?;
+            run_cmd(
+                &root,
+                &cargo(),
+                [
+                    "test",
+                    "-p",
+                    "rflasher-core",
+                    "--features",
+                    "std",
+                    "--lib",
+                    "layout::",
+                ],
+                &[],
+            )?;
+            run_femu(&root)
+        }
+        VerifyTarget::Kani => run_cmd(&root.join("validation"), &cargo(), ["kani"], &[]),
         VerifyTarget::Fast => {
             run_fmt(&root)?;
             run_clippy(&root)?;
@@ -52,6 +85,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
             run_fmt(&root)?;
             run_clippy(&root)?;
             run_tests(&root)?;
+            run_femu(&root)?;
             run_no_std(&root)?;
             run_wasm(&root)?;
             run_package(&root)?;
@@ -156,6 +190,86 @@ fn run_clippy(root: &Path) -> Result<(), String> {
             "--",
             "-D",
             "warnings",
+        ],
+        &[],
+    )
+}
+
+fn run_femu(root: &Path) -> Result<(), String> {
+    let dir = root.join("validation");
+    let cargo = cargo();
+    run_cmd(&dir, &cargo, ["fmt", "--", "--check"], &[])?;
+    run_cmd(
+        &dir,
+        &cargo,
+        ["clippy", "--locked", "--all-targets", "--", "-Dwarnings"],
+        &[],
+    )?;
+    run_cmd(&dir, &cargo, ["test", "--locked"], &[])?;
+    if std::env::var_os("RFLASHER_ROMS").is_some() {
+        run_cmd(
+            &dir,
+            &cargo,
+            [
+                "test",
+                "--locked",
+                "--test",
+                "controllers",
+                "local_firmware_images",
+                "--",
+                "--ignored",
+            ],
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn run_catalog(root: &Path) -> Result<(), String> {
+    run_cmd(
+        root,
+        &cargo(),
+        [
+            "test",
+            "-p",
+            "rflasher-chip-defs",
+            "-p",
+            "rflasher-chips-codegen",
+            "-p",
+            "rflasher-chips",
+            "--features",
+            "static-chips",
+        ],
+        &[],
+    )?;
+    run_cmd(
+        root,
+        &cargo(),
+        [
+            "test",
+            "-p",
+            "rflasher-core",
+            "--features",
+            "std",
+            "--lib",
+            "catalog_addressing",
+        ],
+        &[],
+    )
+}
+
+fn run_properties(root: &Path) -> Result<(), String> {
+    run_cmd(
+        root,
+        &cargo(),
+        [
+            "test",
+            "-p",
+            "rflasher-core",
+            "--features",
+            "std",
+            "--test",
+            "properties",
         ],
         &[],
     )

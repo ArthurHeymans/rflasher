@@ -496,7 +496,7 @@
             unlock: Some(Bp4Srwd),
             ids: [Rdid(id: 0xC86019)],
             total_size: MiB(32),
-            features: (wp_cmp: true, wp_cmp_sr2: true, wrsr_wren: true, wrsr_ewsr: true, otp: true, four_byte_addr: true, qpi: true, status_reg_2: true, wrsr_ext: true),
+            features: (wp_cmp: true, wp_cmp_sr2: true, wrsr_wren: true, wrsr_ewsr: true, otp: true, four_byte_addr: true, four_byte_enter: true, qpi: true, status_reg_2: true, wrsr_ext: true),
             voltage: (min: 1650, max: 2000),
             erase_blocks: [
                 (opcode: 0x20, regions: [(size: KiB(4), count: 8192)]),

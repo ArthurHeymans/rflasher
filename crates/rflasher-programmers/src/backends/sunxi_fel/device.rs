@@ -22,41 +22,26 @@ use rflasher_core::chip::{Features, WriteGranularity};
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
 use rflasher_core::flash::{self, AddressMode, FlashContext};
 use rflasher_core::programmer::{SpiFeatures, SpiMaster};
-use rflasher_core::spi::{Addr24, SpiAddress, SpiCommand, opcodes};
+use rflasher_core::spi::{SpiCommand, TransferRange, WireAddress, opcodes};
 
 use super::chips::{self, ChipFamily, SpiPayloadInfo, spi_cmd};
 use super::error::{Error, Result};
 use super::protocol::{FEL_PID, FEL_VID, FelTransport, FelVersion};
 
-fn validate_bulk_range(addr: u32, len: usize, four_byte: bool) -> CoreResult<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    let last_offset = u32::try_from(len - 1).map_err(|_| CoreError::AddressOutOfBounds)?;
-    let last_addr = addr
-        .checked_add(last_offset)
-        .ok_or(CoreError::AddressOutOfBounds)?;
-    if !four_byte {
-        Addr24::try_new(last_addr)?;
-    }
-    Ok(())
+fn bulk_range(addr: u32, len: usize, mode: AddressMode) -> CoreResult<TransferRange> {
+    TransferRange::new(mode, addr, len)
 }
 
-fn addressed_header(
-    opcode: u8,
-    opcode_4b: u8,
-    addr: u32,
-    four_byte: bool,
-) -> CoreResult<([u8; 5], usize)> {
-    let (op, spi_addr) = if four_byte {
-        (opcode_4b, SpiAddress::FourByte(addr))
+fn addressed_header(opcode: u8, opcode_4b: u8, spi_addr: WireAddress) -> ([u8; 5], usize) {
+    let op = if matches!(spi_addr, WireAddress::FourByte(_)) {
+        opcode_4b
     } else {
-        (opcode, SpiAddress::ThreeByte(Addr24::try_new(addr)?))
+        opcode
     };
     let mut header = [0; 5];
     header[0] = op;
     let addr_len = spi_addr.encode(&mut header[1..]);
-    Ok((header, 1 + addr_len))
+    (header, 1 + addr_len)
 }
 
 /// Allwinner FEL SPI programmer
@@ -309,14 +294,8 @@ impl SunxiFel {
     /// With cmdlen=4096 and swaplen=65536: ~215 pages per batch (limited by
     /// 19 bytes/page in cmd buffer), reducing USB round-trips by ~128×
     /// compared to per-page execution.
-    fn batched_write(
-        &mut self,
-        addr: u32,
-        data: &[u8],
-        page_size: usize,
-        use_4byte: bool,
-    ) -> Result<()> {
-        let addr_len: usize = if use_4byte { 4 } else { 3 };
+    fn batched_write(&mut self, range: TransferRange, data: &[u8], page_size: usize) -> Result<()> {
+        let addr_len = range.address_bytes();
         let wren_opcode: u8 = 0x06;
 
         // Per-page overhead:
@@ -333,7 +312,6 @@ impl SunxiFel {
 
         let mut remaining = data.len();
         let mut data_offset = 0usize;
-        let mut current_addr = addr;
 
         while remaining > 0 {
             let mut cbuf = Vec::with_capacity(cmdlen);
@@ -346,7 +324,10 @@ impl SunxiFel {
                 && txbuf.len() + max_tx_per_page <= swaplen
             {
                 // Respect page boundaries
-                let page_offset = (current_addr as usize) % page_size;
+                let addr = range
+                    .at(data_offset)
+                    .expect("offset within validated transfer");
+                let page_offset = addr.value() as usize % page_size;
                 let bytes_to_page_end = page_size - page_offset;
                 let n = remaining.min(bytes_to_page_end);
 
@@ -372,17 +353,10 @@ impl SunxiFel {
                 cbuf.push(spi_cmd::DESELECT);
 
                 // TX data: PP opcode + address + page data
-                let (header, len) =
-                    addressed_header(opcodes::PP, opcodes::PP_4B, current_addr, use_4byte)
-                        .map_err(|_| {
-                            Error::Protocol(format!(
-                                "3-byte address out of range: {current_addr:#x}"
-                            ))
-                        })?;
+                let (header, len) = addressed_header(opcodes::PP, opcodes::PP_4B, addr);
                 txbuf.extend_from_slice(&header[..len]);
                 txbuf.extend_from_slice(&data[data_offset..data_offset + n]);
 
-                current_addr = current_addr.wrapping_add(n as u32);
                 data_offset += n;
                 remaining -= n;
             }
@@ -403,13 +377,11 @@ impl SunxiFel {
     /// the command buffer via SPI_CMD_FAST, then receives data via RXBUF.
     /// This eliminates the separate FEL write for TX data that `spi_xfer`
     /// would do, saving ~9 USB transfers per chunk.
-    fn fast_read(&mut self, addr: u32, buf: &mut [u8], use_4byte: bool) -> Result<()> {
+    fn fast_read(&mut self, range: TransferRange, buf: &mut [u8]) -> Result<()> {
         let swapbuf = self.spi_info.swapbuf;
         let swaplen = self.spi_info.swaplen as usize;
-        let addr_len: usize = if use_4byte { 4 } else { 3 };
-
+        let addr_len = range.address_bytes();
         let mut offset = 0usize;
-        let mut current_addr = addr;
 
         while offset < buf.len() {
             let chunk_len = (buf.len() - offset).min(swaplen);
@@ -420,11 +392,11 @@ impl SunxiFel {
             cbuf.push(spi_cmd::SELECT);
             cbuf.push(spi_cmd::FAST);
             cbuf.push(fast_len);
-            let (header, len) =
-                addressed_header(opcodes::READ, opcodes::READ_4B, current_addr, use_4byte)
-                    .map_err(|_| {
-                        Error::Protocol(format!("3-byte address out of range: {current_addr:#x}"))
-                    })?;
+            let (header, len) = addressed_header(
+                opcodes::READ,
+                opcodes::READ_4B,
+                range.at(offset).expect("offset within validated transfer"),
+            );
             cbuf.extend_from_slice(&header[..len]);
             cbuf.push(spi_cmd::RXBUF);
             cbuf.extend_from_slice(&swapbuf.to_le_bytes());
@@ -440,7 +412,6 @@ impl SunxiFel {
             buf[offset..offset + chunk_len].copy_from_slice(&data);
 
             offset += chunk_len;
-            current_addr = current_addr.wrapping_add(chunk_len as u32);
         }
 
         Ok(())
@@ -484,9 +455,8 @@ impl SpiMaster for SunxiFel {
         if !Self::supports_bulk_read(ctx) {
             return flash::spi_read(self, ctx, addr, buf).await;
         }
-        let four_byte = ctx.address_mode == AddressMode::FourByte;
-        validate_bulk_range(addr, buf.len(), four_byte)?;
-        self.fast_read(addr, buf, four_byte)
+        let range = bulk_range(addr, buf.len(), ctx.address_mode)?;
+        self.fast_read(range, buf)
             .map_err(|_| CoreError::ReadError { addr })
     }
 
@@ -500,9 +470,8 @@ impl SpiMaster for SunxiFel {
             return flash::spi_program(self, ctx, addr, data).await;
         }
         // Batched page program with on-SoC busy-wait after every page.
-        let four_byte = ctx.address_mode == AddressMode::FourByte;
-        validate_bulk_range(addr, data.len(), four_byte)?;
-        self.batched_write(addr, data, 256, four_byte)
+        let range = bulk_range(addr, data.len(), ctx.address_mode)?;
+        self.batched_write(range, data, 256)
             .map_err(|_| CoreError::WriteError { addr })
     }
 }

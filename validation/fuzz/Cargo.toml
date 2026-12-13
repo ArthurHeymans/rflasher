@@ -1,0 +1,21 @@
+[package]
+name = "rflasher-layout-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rflasher-core = { path = "../../crates/rflasher-core", features = ["std"] }
+
+[[bin]]
+name = "layout"
+path = "layout.rs"
+test = false
+doc = false
+bench = false

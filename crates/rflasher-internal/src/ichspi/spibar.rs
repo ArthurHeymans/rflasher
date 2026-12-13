@@ -11,34 +11,29 @@ pub(super) fn uses_silvermont_sbase(chipset: &DetectedChipset) -> bool {
         && matches!(chipset.enable.device_id, 0x0f1c..=0x0f1f | 0x1f38..=0x1f3b | 0x229c)
 }
 
+/// Only these functions can also be reached through a validated LPC mapping.
+/// Other visible functions must match their enumerated ID exactly.
+enum SpiIdentity {
+    BridgeOrDirect(IchChipset),
+    DirectOnly,
+}
+
+fn spi_identity(id: u16) -> Option<SpiIdentity> {
+    use SpiIdentity::*;
+    Some(match id {
+        0x9d24 | 0xa124 | 0xa2a4 => BridgeOrDirect(IchChipset::Series100SunrisePoint),
+        0xa1a4 | 0xa224 => BridgeOrDirect(IchChipset::C620Lewisburg),
+        0xa3a4 => BridgeOrDirect(IchChipset::Series300CannonPoint),
+        0x5a96 => BridgeOrDirect(IchChipset::ApolloLake),
+        0x3196 => BridgeOrDirect(IchChipset::GeminiLake),
+        0x9da4 | 0xa324 | 0x02a4 | 0x06a4 | 0x34a4 | 0x4da4 | 0xa0a4 | 0x43a4 | 0x51a4 | 0x54a4
+        | 0x7a24 | 0x7aa4 | 0x4b24 | 0x7e23 | 0xa823 | 0xae23 => DirectOnly,
+        _ => return None,
+    })
+}
+
 pub(crate) fn is_visible_spi_id(id: u16) -> bool {
-    matches!(
-        id,
-        0x9d24
-            | 0xa124
-            | 0xa2a4
-            | 0xa1a4
-            | 0xa224
-            | 0x9da4
-            | 0xa324
-            | 0x02a4
-            | 0x06a4
-            | 0x34a4
-            | 0x4da4
-            | 0xa3a4
-            | 0xa0a4
-            | 0x43a4
-            | 0x51a4
-            | 0x54a4
-            | 0x7a24
-            | 0x7aa4
-            | 0x4b24
-            | 0x5a96
-            | 0x3196
-            | 0x7e23
-            | 0xa823
-            | 0xae23
-    )
+    spi_identity(id).is_some()
 }
 
 /// PCI function holding the BIOS control register and, on PCH100+, SPI BAR.
@@ -125,15 +120,7 @@ pub fn get_spibar_address_with_host<H: PciConfigAccess<Error = InternalError>>(
         } else if is_visible_spi_id(chipset.enable.device_id) {
             device == chipset.enable.device_id
         } else {
-            match generation {
-                // SPT-LP, SPT-H (332691: D31:F5 DID A124h) and the 200 Series.
-                IchChipset::Series100SunrisePoint => matches!(device, 0x9d24 | 0xa124 | 0xa2a4),
-                IchChipset::C620Lewisburg => matches!(device, 0xa1a4 | 0xa224),
-                IchChipset::Series300CannonPoint => device == 0xa3a4,
-                IchChipset::ApolloLake => device == 0x5a96,
-                IchChipset::GeminiLake => device == 0x3196,
-                _ => false,
-            }
+            matches!(spi_identity(device), Some(SpiIdentity::BridgeOrDirect(g)) if g == generation)
         };
         if !valid || (!ids_hidden && identity as u16 != 0x8086) {
             return Err(InternalError::ChipsetEnable(

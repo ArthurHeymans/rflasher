@@ -38,11 +38,8 @@ impl<H: HostAccess> IchSpiController<H> {
             | IchChipset::Series100SunrisePoint => true,
             _ => return Ok(None),
         };
-        let (fdoc, fdod) = if self.generation.is_pch100_compatible() {
-            (0xb4, 0xb8)
-        } else {
-            (0xb0, 0xb4)
-        };
+        let fdoc = self.hwseq.fdoc;
+        let fdod = fdoc + 4;
         let read = |selector| {
             self.spibar.write32(fdoc, selector);
             self.spibar.read32(fdod)

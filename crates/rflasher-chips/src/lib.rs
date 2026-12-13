@@ -588,7 +588,7 @@ mod tests {
         )"#;
         let err = db.load_ron(invalid).unwrap_err();
         assert!(matches!(err, ChipDbError::Validation(_)));
-        assert!(err.to_string().contains("no chip-erase block"));
+        assert!(err.to_string().contains("erase opcode"));
         assert!(db.is_empty());
     }
 

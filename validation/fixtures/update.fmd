@@ -1,0 +1,8 @@
+FLASH 2M {
+    DESCRIPTOR 4K
+    BIOS@0x1000 0x1ff000 {
+        FMAP@0x1000 4K
+        UPDATE@0xf123 123
+        COREBOOT(CBFS)@0x20000 1M
+    }
+}

@@ -34,9 +34,10 @@ use crate::host::LinuxHost;
 use crate::host::{HostAccess, MmioAccess};
 use rflasher_core::chip::FlashChip;
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
+use rflasher_core::flash::AddressMode;
 use rflasher_core::flash::{self, FlashContext};
 use rflasher_core::programmer::{SpiFeatures, SpiMaster};
-use rflasher_core::spi::{IoMode, SpiCommand, opcodes};
+use rflasher_core::spi::{IoMode, SpiCommand, TransferRange, opcodes};
 
 /// SPI100 FIFO size (in bytes)
 const SPI100_FIFO_SIZE: usize = 71;
@@ -460,7 +461,10 @@ impl<H: HostAccess> Spi100Controller<H> {
 
         let chip_size = u64::from(ctx.chip.total_size);
         let features = ctx.chip.features;
-        if u64::from(addr) + buf.len() as u64 > chip_size {
+        if u64::from(addr)
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > chip_size)
+        {
             return Err(CoreError::AddressOutOfBounds);
         }
         if buf.is_empty() {
@@ -511,7 +515,10 @@ impl<H: HostAccess> Spi100Controller<H> {
     /// [`Self::read`] once the chip's addressing is known to work.
     fn read_sized(&self, chip_size: u64, start: u32, buf: &mut [u8]) -> Result<(), InternalError> {
         let len = buf.len();
-        if u64::from(start) + len as u64 > chip_size {
+        if u64::from(start)
+            .checked_add(len as u64)
+            .is_none_or(|end| end > chip_size)
+        {
             return Err(InternalError::Io("Flash read outside chip bounds"));
         }
 
@@ -561,32 +568,25 @@ impl<H: HostAccess> Spi100Controller<H> {
         // SPI100 requires native 4-byte opcodes for chips larger than 16 MiB;
         // extended-address-register and address-mode compatibility don't work.
         let four_byte = chip_size > 16 * 1024 * 1024;
-        let len = buf.len();
-        let mut offset = 0;
-
-        while offset < len {
-            let chunk_len = (len - offset).min(SPI100_MAX_DATA_READ);
-            let addr = start + offset as u32;
-
-            let address = addr.to_be_bytes();
-            let address = if four_byte {
-                &address[..]
-            } else {
-                &address[1..]
-            };
+        let mode = if four_byte {
+            AddressMode::FourByte
+        } else {
+            AddressMode::ThreeByte
+        };
+        let range = TransferRange::new(mode, start, buf.len())
+            .map_err(|_| InternalError::Io("Flash read outside wire address range"))?;
+        for (i, chunk) in buf.chunks_mut(SPI100_MAX_DATA_READ).enumerate() {
+            let address = range
+                .at(i * SPI100_MAX_DATA_READ)
+                .expect("chunk within validated transfer");
             let mut writearr = [0u8; 5];
             writearr[0] = if four_byte {
                 opcodes::READ_4B
             } else {
                 opcodes::READ
             };
-            writearr[1..1 + address.len()].copy_from_slice(address);
-
-            self.send_command(
-                &writearr[..1 + address.len()],
-                &mut buf[offset..offset + chunk_len],
-            )?;
-            offset += chunk_len;
+            let n = address.encode(&mut writearr[1..]);
+            self.send_command(&writearr[..1 + n], chunk)?;
         }
 
         Ok(())
@@ -748,18 +748,15 @@ impl<H: HostAccess> Spi100Controller<H> {
             return Ok(());
         }
 
-        let end = addr as u64 + data.len() as u64;
-        if end > 16 * 1024 * 1024 {
-            return Err(InternalError::NotSupported(
-                "AMD SPI100 write currently supports 3-byte addresses only",
-            ));
-        }
+        let range = TransferRange::new(AddressMode::ThreeByte, addr, data.len()).map_err(|_| {
+            InternalError::NotSupported("AMD SPI100 write currently supports 3-byte addresses only")
+        })?;
 
         let mut offset = 0usize;
         while offset < data.len() {
-            let current_addr = addr + offset as u32;
+            let current = range.at(offset).expect("offset within validated transfer");
             let page_remaining =
-                SPI_FLASH_PAGE_SIZE - (current_addr as usize % SPI_FLASH_PAGE_SIZE);
+                SPI_FLASH_PAGE_SIZE - (current.value() as usize % SPI_FLASH_PAGE_SIZE);
             let chunk_len = (data.len() - offset)
                 .min(SPI100_MAX_DATA_WRITE - 3)
                 .min(page_remaining);
@@ -769,9 +766,7 @@ impl<H: HostAccess> Spi100Controller<H> {
             let chunk = &data[offset..offset + chunk_len];
             let mut writearr = [0u8; SPI100_FIFO_SIZE + 1];
             writearr[0] = rflasher_core::spi::opcodes::PP;
-            writearr[1] = (current_addr >> 16) as u8;
-            writearr[2] = (current_addr >> 8) as u8;
-            writearr[3] = current_addr as u8;
+            current.encode(&mut writearr[1..4]);
             writearr[4..4 + chunk_len].copy_from_slice(chunk);
 
             self.send_command(&writearr[..4 + chunk_len], &mut [])?;
@@ -788,25 +783,22 @@ impl<H: HostAccess> Spi100Controller<H> {
             return Err(InternalError::Io("Erase address/length not 4 KiB aligned"));
         }
 
-        let end = addr as u64 + len as u64;
-        if end > 16 * 1024 * 1024 {
-            return Err(InternalError::NotSupported(
-                "AMD SPI100 erase currently supports 3-byte addresses only",
-            ));
-        }
+        let range =
+            TransferRange::new(AddressMode::ThreeByte, addr, len as usize).map_err(|_| {
+                InternalError::NotSupported(
+                    "AMD SPI100 erase currently supports 3-byte addresses only",
+                )
+            })?;
 
-        let mut current = addr;
-        while current < addr + len {
+        for offset in (0..len as usize).step_by(SPI_FLASH_4K_SECTOR as usize) {
+            let mut cmd = [opcodes::SE_20; 4];
+            range
+                .at(offset)
+                .expect("offset within validated transfer")
+                .encode(&mut cmd[1..]);
             self.write_enable()?;
-            let cmd = [
-                rflasher_core::spi::opcodes::SE_20,
-                (current >> 16) as u8,
-                (current >> 8) as u8,
-                current as u8,
-            ];
             self.send_command(&cmd, &mut [])?;
             self.wait_ready()?;
-            current += SPI_FLASH_4K_SECTOR;
         }
 
         Ok(())
