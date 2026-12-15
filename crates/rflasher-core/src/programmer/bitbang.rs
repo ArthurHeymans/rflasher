@@ -180,7 +180,7 @@ pub mod dual {
     /// Write a byte in dual mode (4 clocks, 2 bits per clock, MSB first)
     pub fn write_byte<M: BitbangDualIo + ?Sized>(master: &mut M, byte: u8) {
         // MSB first: bits 7-6, then 5-4, then 3-2, then 1-0
-        for shift in (0..8).rev().step_by(2) {
+        for shift in [6, 4, 2, 0] {
             let bits = (byte >> shift) & 0x3;
             master.set_sck_set_dual_io(false, bits);
             master.half_period_delay();
@@ -281,4 +281,50 @@ pub fn features_for_dual() -> SpiFeatures {
 /// Get features for quad I/O capable master
 pub fn features_for_quad() -> SpiFeatures {
     SpiFeatures::FOUR_BYTE_ADDR | SpiFeatures::DUAL | SpiFeatures::QUAD | SpiFeatures::QPI
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records the IO1:IO0 pair the flash samples on each rising edge.
+    #[derive(Default)]
+    struct Lanes {
+        io: u8,
+        sampled: [u8; 4],
+        edges: usize,
+    }
+
+    impl BitbangSpiMaster for Lanes {
+        fn set_cs(&mut self, _: bool) {}
+        fn set_sck(&mut self, high: bool) {
+            if high {
+                self.sampled[self.edges] = self.io;
+                self.edges += 1;
+            }
+        }
+        fn set_mosi(&mut self, _: bool) {}
+        fn get_miso(&self) -> bool {
+            false
+        }
+        fn half_period_delay(&self) {}
+    }
+
+    impl BitbangDualIo for Lanes {
+        fn set_sck_set_dual_io(&mut self, sck: bool, io: u8) {
+            self.io = io;
+            self.set_sck(sck);
+        }
+        fn set_sck_get_dual_io(&mut self, _: bool) -> u8 {
+            0
+        }
+        fn set_idle_io(&mut self) {}
+    }
+
+    #[test]
+    fn dual_write_clocks_bit_pairs_from_the_msb() {
+        let mut lanes = Lanes::default();
+        dual::write_byte(&mut lanes, 0b10_01_11_00);
+        assert_eq!(lanes.sampled, [0b10, 0b01, 0b11, 0b00]);
+    }
 }
