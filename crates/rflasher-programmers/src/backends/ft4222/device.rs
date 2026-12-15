@@ -244,12 +244,45 @@ impl Ft4222 {
     /// Initialize the FT4222H for SPI master mode.
     async fn init(&mut self) -> Result<()> {
         let (chip_version, version2, version3) = self.get_version().await?;
-        log::info!(
-            "FT4222H version: chip=0x{:08X} (0x{:08X} 0x{:08X})",
-            chip_version,
-            version2,
-            version3
-        );
+        let silicon_rev = silicon_revision(chip_version);
+        if let Some(letter) = silicon_rev.and_then(silicon_revision_letter) {
+            log::info!(
+                "FT4222H silicon revision {}, chip version 0x{:08X} (0x{:08X} 0x{:08X})",
+                letter,
+                chip_version,
+                version2,
+                version3
+            );
+        } else {
+            log::warn!(
+                "FT4222H unrecognized chip version 0x{:08X} (0x{:08X} 0x{:08X}), assuming pre-D silicon",
+                chip_version,
+                version2,
+                version3
+            );
+        }
+
+        // TN_161 section 3.3.3: pre-D silicon (revisions A-C) hangs on
+        // single-write + multi-read transfers without a multi-write phase.
+        let capped_mode = effective_io_mode(self.config.io_mode, silicon_rev);
+        if capped_mode != self.config.io_mode {
+            log::warn!(
+                "Pre-D FT4222H silicon detected, disabling quad I/O and QPI \
+                 (cf. TN_161 errata, section 3.3.3). Falling back to dual I/O."
+            );
+            self.config.io_mode = capped_mode;
+        }
+
+        // TN_161 section 3.2.3: revisions A and B lose the last byte and stop
+        // responding in SPI-master single mode (fixed in revision C).
+        if let Some(rev @ (1 | 2)) = silicon_rev {
+            let letter = silicon_revision_letter(rev).unwrap_or('?');
+            log::warn!(
+                "FT4222H revision {} silicon loses data in SPI-master single mode \
+                 (cf. TN_161 errata, section 3.2.3); expect failures.",
+                letter
+            );
+        }
 
         let channels = self.get_num_channels().await?;
         log::debug!("FT4222H channels: {}", channels);

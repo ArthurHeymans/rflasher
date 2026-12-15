@@ -275,6 +275,41 @@ impl IoMode {
     }
 }
 
+/// Decode the FT4222H silicon revision from the `GET_VERSION` `chip_version` word.
+///
+/// Per AN_329 ("User Guide for LibFT4222", section 3.2.10), `chip_version` is
+/// `0x42220100`, `0x42220200`, `0x42220300`, and `0x42220400` for revisions A,
+/// B, C, and D respectively.
+///
+/// Returns `Some(1..=26)` for revisions `'A'..='Z'`, or `None` if `chip_version`
+/// does not match the known pattern.
+pub fn silicon_revision(chip_version: u32) -> Option<u8> {
+    if (chip_version & 0xFFFF_00FF) != 0x4222_0000 {
+        return None;
+    }
+    let rev = ((chip_version >> 8) & 0xFF) as u8;
+    (1..=26).contains(&rev).then_some(rev)
+}
+
+/// Convert a 1-based silicon revision number (`1..=26`) to its letter (`'A'..='Z'`).
+pub fn silicon_revision_letter(rev: u8) -> Option<char> {
+    (1..=26).contains(&rev).then(|| (b'A' + (rev - 1)) as char)
+}
+
+/// Cap the requested I/O mode for FT4222H silicon errata.
+///
+/// Per TN_161 ("FT4222H Errata Technical Note", section 3.3.3), revisions A–C
+/// hang on single-write + multi-read transfers without a multi-write phase
+/// (used by 1-1-2/1-1-4 reads). Cap pre-D and unrecognized silicon at `Dual`
+/// when `Quad` is requested.
+pub fn effective_io_mode(requested: IoMode, silicon_rev: Option<u8>) -> IoMode {
+    if requested == IoMode::Quad && silicon_rev.is_none_or(|r| r < 4) {
+        IoMode::Dual
+    } else {
+        requested
+    }
+}
+
 // ============================================================================
 // SPI configuration
 // ============================================================================
@@ -358,5 +393,26 @@ mod tests {
         assert_eq!(IoMode::parse("2"), Some(IoMode::Dual));
         assert_eq!(IoMode::parse("4"), Some(IoMode::Quad));
         assert_eq!(IoMode::parse("invalid"), None);
+    }
+
+    #[test]
+    fn test_silicon_revision_and_pre_d_guard() {
+        assert_eq!(silicon_revision(0x4222_0100), Some(1));
+        assert_eq!(silicon_revision(0x4222_0300), Some(3));
+        assert_eq!(silicon_revision(0x4222_0400), Some(4));
+        assert_eq!(silicon_revision_letter(1), Some('A'));
+        assert_eq!(silicon_revision_letter(4), Some('D'));
+        assert_eq!(silicon_revision(0x4222_0000), None);
+        assert_eq!(silicon_revision(0x4222_1B00), None);
+        assert_eq!(silicon_revision(0x1234_0400), None);
+
+        // Pre-D and unrecognized silicon cap Quad -> Dual
+        assert_eq!(effective_io_mode(IoMode::Quad, None), IoMode::Dual);
+        assert_eq!(effective_io_mode(IoMode::Quad, Some(3)), IoMode::Dual);
+        assert_eq!(effective_io_mode(IoMode::Dual, Some(3)), IoMode::Dual);
+        assert_eq!(effective_io_mode(IoMode::Single, Some(1)), IoMode::Single);
+
+        // Rev D and newer allow Quad
+        assert_eq!(effective_io_mode(IoMode::Quad, Some(4)), IoMode::Quad);
     }
 }
