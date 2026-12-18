@@ -59,17 +59,16 @@ fn validate_firmware_range(phys_addr: u64, size: usize) -> Option<usize> {
 }
 
 #[inline(always)]
-fn checked_mmio_ptr<T>(base: *mut u8, size: usize, offset: usize) -> *mut T {
-    let end = offset
-        .checked_add(core::mem::size_of::<T>())
-        .expect("MMIO offset overflow");
-    assert!(end <= size, "MMIO access out of range");
+fn checked_mmio_ptr<T>(base: *mut u8, size: usize, offset: usize) -> Option<*mut T> {
+    let end = offset.checked_add(core::mem::size_of::<T>())?;
+    if end > size {
+        return None;
+    }
     // Use `wrapping_add` rather than `add`: on firmware targets `base` is an
     // integer-derived MMIO address rather than a Rust allocation, so `ptr::add`'s
     // in-allocated-object precondition does not apply. Bounds were verified above.
     let ptr = base.wrapping_add(offset) as *mut T;
-    assert!(ptr.is_aligned(), "unaligned MMIO access");
-    ptr
+    ptr.is_aligned().then_some(ptr)
 }
 
 /// A mapped region of physical memory.
@@ -186,14 +185,16 @@ impl PhysMap {
     }
 
     #[inline(always)]
-    fn ptr<T>(&self, offset: usize) -> *mut T {
+    fn ptr<T>(&self, offset: usize) -> Option<*mut T> {
         checked_mmio_ptr::<T>(self.ptr, self.size, offset)
     }
 
     /// Reads an 8-bit value from the mapped region.
     #[inline(always)]
     pub fn read8(&self, offset: usize) -> u8 {
-        let ptr = self.ptr::<u8>(offset);
+        let Some(ptr) = self.ptr::<u8>(offset) else {
+            return u8::MAX;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant.
         unsafe { core::ptr::read_volatile(ptr) }
@@ -202,7 +203,9 @@ impl PhysMap {
     /// Reads a 16-bit value from the mapped region.
     #[inline(always)]
     pub fn read16(&self, offset: usize) -> u16 {
-        let ptr = self.ptr::<u16>(offset);
+        let Some(ptr) = self.ptr::<u16>(offset) else {
+            return u16::MAX;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant.
         unsafe { core::ptr::read_volatile(ptr) }
@@ -211,7 +214,9 @@ impl PhysMap {
     /// Reads a 32-bit value from the mapped region.
     #[inline(always)]
     pub fn read32(&self, offset: usize) -> u32 {
-        let ptr = self.ptr::<u32>(offset);
+        let Some(ptr) = self.ptr::<u32>(offset) else {
+            return u32::MAX;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant.
         unsafe { core::ptr::read_volatile(ptr) }
@@ -220,7 +225,9 @@ impl PhysMap {
     /// Reads an aligned 64-bit value from a mapped data window.
     #[inline(always)]
     pub fn read64(&self, offset: usize) -> u64 {
-        let ptr = self.ptr::<u64>(offset);
+        let Some(ptr) = self.ptr::<u64>(offset) else {
+            return u64::MAX;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant. Callers use this only for flash data windows.
         unsafe { core::ptr::read_volatile(ptr) }
@@ -229,7 +236,9 @@ impl PhysMap {
     /// Writes an 8-bit value to the mapped region.
     #[inline(always)]
     pub fn write8(&self, offset: usize, value: u8) {
-        let ptr = self.ptr::<u8>(offset);
+        let Some(ptr) = self.ptr::<u8>(offset) else {
+            return;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant.
         unsafe {
@@ -240,7 +249,9 @@ impl PhysMap {
     /// Writes a 16-bit value to the mapped region.
     #[inline(always)]
     pub fn write16(&self, offset: usize, value: u16) {
-        let ptr = self.ptr::<u16>(offset);
+        let Some(ptr) = self.ptr::<u16>(offset) else {
+            return;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant.
         unsafe {
@@ -251,7 +262,9 @@ impl PhysMap {
     /// Writes a 32-bit value to the mapped region.
     #[inline(always)]
     pub fn write32(&self, offset: usize, value: u32) {
-        let ptr = self.ptr::<u32>(offset);
+        let Some(ptr) = self.ptr::<u32>(offset) else {
+            return;
+        };
         // SAFETY: bounds and alignment are checked by `ptr`; MMIO validity is
         // a constructor invariant.
         unsafe {
@@ -395,44 +408,43 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "out of range")]
     fn checked_mmio_ptr_rejects_short_region_for_u16() {
         let mut buf = [0u64; 1];
-        let _ = checked_mmio_ptr::<u16>(buf.as_mut_ptr().cast(), 1, 0);
+        assert_eq!(checked_mmio_ptr::<u16>(buf.as_mut_ptr().cast(), 1, 0), None);
     }
 
     #[test]
-    #[should_panic(expected = "out of range")]
     fn checked_mmio_ptr_rejects_short_region_for_u32() {
         let mut buf = [0u64; 1];
-        let _ = checked_mmio_ptr::<u32>(buf.as_mut_ptr().cast(), 3, 0);
+        assert_eq!(checked_mmio_ptr::<u32>(buf.as_mut_ptr().cast(), 3, 0), None);
     }
 
     #[test]
-    #[should_panic(expected = "overflow")]
     fn checked_mmio_ptr_rejects_offset_overflow() {
         let mut buf = [0u64; 2];
-        let _ = checked_mmio_ptr::<u32>(buf.as_mut_ptr().cast(), 16, usize::MAX);
+        assert_eq!(
+            checked_mmio_ptr::<u32>(buf.as_mut_ptr().cast(), 16, usize::MAX),
+            None
+        );
     }
 
     #[test]
-    #[should_panic(expected = "unaligned")]
     fn checked_mmio_ptr_checks_effective_pointer_alignment() {
         let mut buf = [0u64; 2];
         // Base pointer itself is misaligned by 1 byte, even though offset == 0.
         let unaligned_base = unsafe { buf.as_mut_ptr().cast::<u8>().add(1) };
-        let _ = checked_mmio_ptr::<u64>(unaligned_base, 8, 0);
+        assert_eq!(checked_mmio_ptr::<u64>(unaligned_base, 8, 0), None);
     }
 
     #[test]
     fn checked_mmio_ptr_accepts_aligned_in_bounds_access() {
         let mut buf = [0u64; 2];
         let base = buf.as_mut_ptr().cast::<u8>();
-        let p64 = checked_mmio_ptr::<u64>(base, 16, 8);
+        let p64 = checked_mmio_ptr::<u64>(base, 16, 8).unwrap();
         assert!(p64.is_aligned());
-        let p32 = checked_mmio_ptr::<u32>(base, 16, 12);
+        let p32 = checked_mmio_ptr::<u32>(base, 16, 12).unwrap();
         assert!(p32.is_aligned());
-        let p16 = checked_mmio_ptr::<u16>(base, 16, 14);
+        let p16 = checked_mmio_ptr::<u16>(base, 16, 14).unwrap();
         assert!(p16.is_aligned());
     }
 }

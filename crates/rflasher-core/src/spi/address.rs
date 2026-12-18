@@ -31,20 +31,31 @@ impl AddressWidth {
         }
     }
 
-    /// Encode an address into bytes
-    pub fn encode(&self, address: u32, buf: &mut [u8]) {
+    /// Encode an address into `buf` in big-endian byte order.
+    ///
+    /// Returns the number of bytes written, or `None` if `buf` is shorter than
+    /// [`Self::bytes`].
+    pub fn encode(&self, address: u32, buf: &mut [u8]) -> Option<usize> {
         match self {
-            Self::None => {}
+            Self::None => Some(0),
             Self::ThreeByte => {
-                buf[0] = (address >> 16) as u8;
-                buf[1] = (address >> 8) as u8;
-                buf[2] = address as u8;
+                let [b0, b1, b2, ..] = buf else {
+                    return None;
+                };
+                *b0 = (address >> 16) as u8;
+                *b1 = (address >> 8) as u8;
+                *b2 = address as u8;
+                Some(3)
             }
             Self::FourByte => {
-                buf[0] = (address >> 24) as u8;
-                buf[1] = (address >> 16) as u8;
-                buf[2] = (address >> 8) as u8;
-                buf[3] = address as u8;
+                let [b0, b1, b2, b3, ..] = buf else {
+                    return None;
+                };
+                *b0 = (address >> 24) as u8;
+                *b1 = (address >> 16) as u8;
+                *b2 = (address >> 8) as u8;
+                *b3 = address as u8;
+                Some(4)
             }
         }
     }
@@ -150,18 +161,13 @@ impl SpiAddress {
         self.width().bytes()
     }
 
-    /// Encode this address into `buf` and return the number of bytes written.
-    pub fn encode(self, buf: &mut [u8]) -> usize {
+    /// Encode this address into `buf` and return the number of bytes written,
+    /// or `None` if `buf` is too small.
+    pub fn encode(self, buf: &mut [u8]) -> Option<usize> {
         match self {
-            Self::None => 0,
-            Self::ThreeByte(addr) => {
-                AddressWidth::ThreeByte.encode(addr.get(), buf);
-                3
-            }
-            Self::FourByte(addr) => {
-                AddressWidth::FourByte.encode(addr, buf);
-                4
-            }
+            Self::None => Some(0),
+            Self::ThreeByte(addr) => AddressWidth::ThreeByte.encode(addr.get(), buf),
+            Self::FourByte(addr) => AddressWidth::FourByte.encode(addr, buf),
         }
     }
 }

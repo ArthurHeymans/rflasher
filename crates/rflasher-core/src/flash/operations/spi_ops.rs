@@ -165,9 +165,16 @@ async fn check_programmed_range<M: SpiMaster + ?Sized>(
     let mut buf = [0u8; CHUNK_SIZE];
     for (i, expected) in data.chunks(CHUNK_SIZE).enumerate() {
         let chunk_addr = addr + (i * CHUNK_SIZE) as u32;
-        let actual = &mut buf[..expected.len()];
+        let Some(actual) = buf.get_mut(..expected.len()) else {
+            return Err(Error::ProgrammerError);
+        };
         read(master, ctx, chunk_addr, actual).await?;
-        if let Some(pos) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+        if let Some((pos, (&found, &expected_byte))) = actual
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
             let addr = chunk_addr + pos as u32;
             log::error!(
                 "Program at 0x{addr:08X} was ignored or incomplete; WPS individual \
@@ -175,8 +182,8 @@ async fn check_programmed_range<M: SpiMaster + ?Sized>(
             );
             return Err(Error::VerifyError {
                 addr,
-                expected: expected[pos],
-                found: actual[pos],
+                expected: expected_byte,
+                found,
             });
         }
     }
@@ -333,11 +340,11 @@ pub async fn spi_program<M: SpiMaster + ?Sized>(
         protocol::enter_4byte_mode_with_features(master, features).await?;
     }
 
-    let mut offset = 0usize;
+    let mut rest = data;
     let mut current_addr = addr;
 
-    while offset < data.len() {
-        let remaining = data.len() - offset;
+    while !rest.is_empty() {
+        let remaining = rest.len();
 
         let chunk_size = if write_granularity == WriteGranularity::Byte
             || features.contains(Features::AAI_WORD)
@@ -354,7 +361,9 @@ pub async fn spi_program<M: SpiMaster + ?Sized>(
             core::cmp::min(core::cmp::min(bytes_to_page_end, remaining), max_write)
         };
 
-        let chunk = &data[offset..offset + chunk_size];
+        let Some((chunk, tail)) = rest.split_at_checked(chunk_size) else {
+            return Err(Error::ProgrammerError);
+        };
 
         let result =
             protocol::program_page_with_addressing(master, opcode, current_addr, chunk, addressing)
@@ -373,7 +382,7 @@ pub async fn spi_program<M: SpiMaster + ?Sized>(
             return result;
         }
 
-        offset += chunk_size;
+        rest = tail;
         current_addr += chunk_size as u32;
     }
 
@@ -401,7 +410,9 @@ pub async fn check_erased_range<M: SpiMaster + ?Sized>(
     let mut offset = 0u32;
     while offset < len {
         let chunk_len = core::cmp::min(CHUNK_SIZE as u32, len - offset) as usize;
-        let chunk_buf = &mut buf[..chunk_len];
+        let Some(chunk_buf) = buf.get_mut(..chunk_len) else {
+            return Err(Error::ProgrammerError);
+        };
 
         read(master, ctx, addr + offset, chunk_buf).await?;
 
@@ -624,9 +635,10 @@ async fn erase_spi_unprotected<M: SpiMaster + ?Sized>(
     let mut current = addr;
     let mut result = Ok(());
     while current < end {
-        let size = block
-            .block_size_at_boundary(current)
-            .expect("validated erase geometry");
+        let Some(size) = block.block_size_at_boundary(current) else {
+            result = Err(Error::InvalidAlignment);
+            break;
+        };
         if let Err(err) = protocol::erase_block(
             master,
             opcode,

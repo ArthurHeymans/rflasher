@@ -300,14 +300,16 @@ async fn parse_bfpt<M: SpiMaster + ?Sized>(
     // Read the parameter table
     let mut buf = [0u8; 92]; // Up to 23 DWORDs (JESD216F)
     let read_len = core::cmp::min(len, buf.len());
-    read_sfdp(master, header.table_pointer, &mut buf[..read_len]).await?;
+    let table_buf = buf.get_mut(..read_len).ok_or(Error::ChipNotSupported)?;
+    read_sfdp(master, header.table_pointer, table_buf).await?;
 
     let mut params = BasicFlashParams {
         revision: header.revision,
         ..Default::default()
     };
 
-    let get_dword = |offset| read_dword(&buf[..read_len], offset).unwrap_or(0);
+    let table_slice = buf.get(..read_len).unwrap_or(&[]);
+    let get_dword = |offset| read_dword(table_slice, offset).unwrap_or(0);
 
     // Parse mandatory DWORDs (JESD216, 9 DWORDs minimum)
     parse_bfpt_dword1(get_dword(0), &mut params); // DWORD 1
@@ -358,9 +360,11 @@ async fn parse_4byte_addr_table<M: SpiMaster + ?Sized>(
     // Read the parameter table (2 DWORDs)
     let mut buf = [0u8; 8];
     let read_len = core::cmp::min(len, buf.len());
-    read_sfdp(master, header.table_pointer, &mut buf[..read_len]).await?;
+    let table_buf = buf.get_mut(..read_len).ok_or(Error::ChipNotSupported)?;
+    read_sfdp(master, header.table_pointer, table_buf).await?;
 
-    let get_dword = |offset| read_dword(&buf[..read_len], offset).unwrap_or(0);
+    let table_slice = buf.get(..read_len).unwrap_or(&[]);
+    let get_dword = |offset| read_dword(table_slice, offset).unwrap_or(0);
 
     let table = FourByteAddrTable {
         revision: header.revision,

@@ -147,18 +147,21 @@ impl<H: HostAccess> IchSpiController<H> {
             return Ok(());
         }
 
-        let mut offset = 0;
+        let mut rest = buf;
         let mut current_addr = addr as u64;
 
         // Clear FDONE, FCERR, AEL by writing 1s to them (do once at start)
         self.spibar
             .write16(ICH9_REG_HSFS, self.spibar.read16(ICH9_REG_HSFS));
 
-        while offset < len {
+        while !rest.is_empty() {
             // Calculate block size (max 64 bytes, respect 256-byte page boundaries)
-            let remaining = len - offset;
+            let remaining = rest.len();
             let page_remaining = 256 - (current_addr as usize & 0xFF);
             let block_len = remaining.min(HWSEQ_MAX_DATA).min(page_remaining);
+            let (chunk, tail) = rest
+                .split_at_mut_checked(block_len)
+                .ok_or(InternalError::Io("Flash read outside buffer bounds"))?;
 
             self.hwseq_set_addr(current_addr as u32);
 
@@ -174,9 +177,9 @@ impl<H: HostAccess> IchSpiController<H> {
             self.hwseq_wait_for_cycle(30_000_000)?;
 
             // Read data from FDATA registers
-            self.read_data(&mut buf[offset..offset + block_len]);
+            self.read_data(chunk);
 
-            offset += block_len;
+            rest = tail;
             current_addr += block_len as u64;
         }
 
@@ -196,23 +199,26 @@ impl<H: HostAccess> IchSpiController<H> {
         // Refuse before the first chunk, not part-way through.
         self.check_range(FlashAccess::Modify, addr, len as u64)?;
         self.mutation_gate()?;
-        let mut offset = 0;
+        let mut rest = data;
         let mut current_addr = addr as u64;
 
         // Clear FDONE, FCERR, AEL by writing 1s to them (do once at start)
         self.spibar
             .write16(ICH9_REG_HSFS, self.spibar.read16(ICH9_REG_HSFS));
 
-        while offset < len {
+        while !rest.is_empty() {
             // Calculate block size (max 64 bytes, respect 256-byte page boundaries)
-            let remaining = len - offset;
+            let remaining = rest.len();
             let page_remaining = 256 - (current_addr as usize & 0xFF);
             let block_len = remaining.min(HWSEQ_MAX_DATA).min(page_remaining);
+            let (chunk, tail) = rest
+                .split_at_checked(block_len)
+                .ok_or(InternalError::Io("Flash write outside buffer bounds"))?;
 
             self.hwseq_set_addr(current_addr as u32);
 
             // Fill data registers first (before starting cycle)
-            self.fill_data(&data[offset..offset + block_len]);
+            self.fill_data(chunk);
 
             // Set up write cycle using read-modify-write to preserve reserved bits
             let mut hsfc = self.spibar.read16(ICH9_REG_HSFC);
@@ -226,7 +232,7 @@ impl<H: HostAccess> IchSpiController<H> {
             // Wait for completion (30 second timeout)
             self.hwseq_wait_for_cycle(30_000_000)?;
 
-            offset += block_len;
+            rest = tail;
             current_addr += block_len as u64;
         }
 
@@ -330,32 +336,20 @@ impl<H: HostAccess> IchSpiController<H> {
     /// This is performance-critical for flash read operations.
     #[inline(always)]
     pub(super) fn read_data(&self, buf: &mut [u8]) {
-        let len = buf.len();
         let mut offset = 0;
+        let (chunks, rem) = buf.as_chunks_mut::<4>();
 
         // Process full 32-bit words
-        while offset + 4 <= len {
-            let temp = self.spibar.read32(ICH9_REG_FDATA0 + offset);
-            // Use native endianness (x86 is little-endian, matching flash byte order)
-            buf[offset] = temp as u8;
-            buf[offset + 1] = (temp >> 8) as u8;
-            buf[offset + 2] = (temp >> 16) as u8;
-            buf[offset + 3] = (temp >> 24) as u8;
+        for chunk in chunks {
+            *chunk = self.spibar.read32(ICH9_REG_FDATA0 + offset).to_le_bytes();
             offset += 4;
         }
 
         // Handle remaining bytes (0-3)
-        if offset < len {
-            let temp = self.spibar.read32(ICH9_REG_FDATA0 + offset);
-            let remaining = len - offset;
-            if remaining > 0 {
-                buf[offset] = temp as u8;
-            }
-            if remaining > 1 {
-                buf[offset + 1] = (temp >> 8) as u8;
-            }
-            if remaining > 2 {
-                buf[offset + 2] = (temp >> 16) as u8;
+        if !rem.is_empty() {
+            let temp = self.spibar.read32(ICH9_REG_FDATA0 + offset).to_le_bytes();
+            for (dst, src) in rem.iter_mut().zip(temp) {
+                *dst = src;
             }
         }
     }
@@ -366,37 +360,24 @@ impl<H: HostAccess> IchSpiController<H> {
     /// This is performance-critical for flash write operations.
     #[inline(always)]
     pub(super) fn fill_data(&self, data: &[u8]) {
-        let len = data.len();
-        if len == 0 {
-            return;
-        }
-
         let mut offset = 0;
+        let (chunks, rem) = data.as_chunks::<4>();
 
         // Process full 32-bit words
-        while offset + 4 <= len {
-            let temp = (data[offset] as u32)
-                | ((data[offset + 1] as u32) << 8)
-                | ((data[offset + 2] as u32) << 16)
-                | ((data[offset + 3] as u32) << 24);
-            self.spibar.write32(ICH9_REG_FDATA0 + offset, temp);
+        for chunk in chunks {
+            self.spibar
+                .write32(ICH9_REG_FDATA0 + offset, u32::from_le_bytes(*chunk));
             offset += 4;
         }
 
         // Handle remaining bytes (0-3)
-        if offset < len {
-            let mut temp: u32 = 0;
-            let remaining = len - offset;
-            if remaining > 0 {
-                temp |= data[offset] as u32;
+        if !rem.is_empty() {
+            let mut bytes = [0u8; 4];
+            for (dst, &src) in bytes.iter_mut().zip(rem) {
+                *dst = src;
             }
-            if remaining > 1 {
-                temp |= (data[offset + 1] as u32) << 8;
-            }
-            if remaining > 2 {
-                temp |= (data[offset + 2] as u32) << 16;
-            }
-            self.spibar.write32(ICH9_REG_FDATA0 + offset, temp);
+            self.spibar
+                .write32(ICH9_REG_FDATA0 + offset, u32::from_le_bytes(bytes));
         }
     }
 }

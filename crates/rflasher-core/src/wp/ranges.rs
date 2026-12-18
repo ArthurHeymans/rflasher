@@ -103,17 +103,17 @@ fn decode_range_generic(
     double_coeff: bool,
 ) -> WpRange {
     let bp = bits.bp_value();
-    let bp_count = bits.bp_count;
+    let bp_count = bits.bp_count.min(super::MAX_BP_BITS);
 
     // BP = 0 means no protection
-    if bp == 0 {
+    if bp == 0 || bp_count == 0 {
         let range = WpRange::none();
         return apply_cmp(range, bits.cmp, total_size);
     }
 
     // BP = all 1s typically means full chip protection
     let max_bp = (1u8 << bp_count).saturating_sub(1);
-    if bp == max_bp && bp_count > 0 {
+    if bp >= max_bp {
         let range = WpRange::full(total_size);
         return apply_cmp(range, bits.cmp, total_size);
     }
@@ -132,16 +132,18 @@ fn decode_range_generic(
     // Calculate protected size
     // For typical chips: size = block_size * 2^(bp - 1)
     // This gives: BP1=1 block, BP2=2 blocks, BP3=4 blocks, etc.
-    let exponent = bp.saturating_sub(1);
-    let mut coefficient: u32 = 1 << exponent;
+    let exponent = u32::from(bp.saturating_sub(1));
+    let mut coefficient: u32 = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
 
     if double_coeff {
-        coefficient *= 2;
+        coefficient = coefficient.saturating_mul(2);
     }
 
     let mut protected_size = if !fixed_64k && !double_coeff && bits.sec != Some(1) {
         // Scale the block unit for large chips, but never below 64 KiB.
-        let max_coeff = 1u32 << (max_bp - 2);
+        let max_coeff = 1u32
+            .checked_shl(u32::from(max_bp.saturating_sub(2)))
+            .unwrap_or(u32::MAX);
         let block_len = (total_size / 2 / max_coeff).max(64 * 1024);
         block_len.saturating_mul(coefficient)
     } else {

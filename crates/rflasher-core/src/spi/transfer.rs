@@ -29,8 +29,8 @@ impl WireAddress {
     }
 
     /// Write the big-endian address into a buffer with space for its width.
-    /// Returns the number of bytes written.
-    pub fn encode(self, buf: &mut [u8]) -> usize {
+    /// Returns the number of bytes written, or `None` if `buf` is too small.
+    pub fn encode(self, buf: &mut [u8]) -> Option<usize> {
         match self {
             Self::ThreeByte(a) => SpiAddress::ThreeByte(a),
             Self::FourByte(a) => SpiAddress::FourByte(a),

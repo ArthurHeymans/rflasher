@@ -15,6 +15,15 @@ use crate::error::InternalError;
 
 pub use rflasher_pci::{PciAddress, PciConfigAccess};
 
+/// Natural access width for [`MmioAccess::read_aligned`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignedReadWidth {
+    /// Source-aligned 32-bit loads.
+    Bytes4,
+    /// Source-aligned 64-bit loads.
+    Bytes8,
+}
+
 /// Provides volatile MMIO access to a mapped controller register window.
 pub trait MmioAccess {
     /// Reads an 8-bit MMIO value at `offset`.
@@ -33,26 +42,50 @@ pub trait MmioAccess {
     /// Copies from a data window using source-aligned 4- or 8-byte reads.
     /// Unaligned leading and trailing bytes are read individually, never
     /// accessing outside the requested range. Not for side-effecting registers.
-    fn read_aligned(&self, mut offset: usize, dst: &mut [u8], alignment: usize) {
-        assert!(matches!(alignment, 4 | 8));
-        let prefix = ((alignment - offset % alignment) % alignment).min(dst.len());
-        let (head, rest) = dst.split_at_mut(prefix);
-        for byte in head {
-            *byte = self.read8(offset);
-            offset += 1;
+    fn read_aligned(&self, mut offset: usize, dst: &mut [u8], width: AlignedReadWidth) {
+        if offset.checked_add(dst.len()).is_none() {
+            dst.fill(u8::MAX);
+            return;
         }
-        let mut chunks = rest.chunks_exact_mut(alignment);
-        for chunk in &mut chunks {
-            if alignment == 8 {
-                chunk.copy_from_slice(&self.read64(offset).to_le_bytes());
-            } else {
-                chunk.copy_from_slice(&self.read32(offset).to_le_bytes());
+        match width {
+            AlignedReadWidth::Bytes8 => {
+                let prefix = ((8 - (offset & 7)) & 7).min(dst.len());
+                let Some((head, rest)) = dst.split_at_mut_checked(prefix) else {
+                    return;
+                };
+                for byte in head {
+                    *byte = self.read8(offset);
+                    offset += 1;
+                }
+                let (chunks, tail) = rest.as_chunks_mut::<8>();
+                for chunk in chunks {
+                    *chunk = self.read64(offset).to_le_bytes();
+                    offset += 8;
+                }
+                for byte in tail {
+                    *byte = self.read8(offset);
+                    offset += 1;
+                }
             }
-            offset += alignment;
-        }
-        for byte in chunks.into_remainder() {
-            *byte = self.read8(offset);
-            offset += 1;
+            AlignedReadWidth::Bytes4 => {
+                let prefix = ((4 - (offset & 3)) & 3).min(dst.len());
+                let Some((head, rest)) = dst.split_at_mut_checked(prefix) else {
+                    return;
+                };
+                for byte in head {
+                    *byte = self.read8(offset);
+                    offset += 1;
+                }
+                let (chunks, tail) = rest.as_chunks_mut::<4>();
+                for chunk in chunks {
+                    *chunk = self.read32(offset).to_le_bytes();
+                    offset += 4;
+                }
+                for byte in tail {
+                    *byte = self.read8(offset);
+                    offset += 1;
+                }
+            }
         }
     }
 
@@ -767,13 +800,13 @@ pub(crate) mod tests {
     #[test]
     fn aligned_data_reads_preserve_bytes_and_stay_within_the_requested_range() {
         let source: Vec<u8> = (0..96).map(|i| (i * 17) as u8).collect();
-        for alignment in [4, 8] {
+        for (width, alignment) in [(AlignedReadWidth::Bytes4, 4), (AlignedReadWidth::Bytes8, 8)] {
             for start in 0..alignment {
                 for len in 0..=71 {
                     let memory = FakeMmio::default();
                     memory.set_bytes(0, &source);
                     let mut data = vec![0xcc; len + 2];
-                    memory.read_aligned(start, &mut data[1..len + 1], alignment);
+                    memory.read_aligned(start, &mut data[1..len + 1], width);
                     assert_eq!(&data[1..len + 1], &source[start..start + len]);
                     assert_eq!((data[0], data[len + 1]), (0xcc, 0xcc));
                     let reads = memory.reads();

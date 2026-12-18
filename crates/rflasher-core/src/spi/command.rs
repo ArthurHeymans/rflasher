@@ -197,43 +197,23 @@ impl<'a> SpiCommand<'a> {
         1 + self.address.bytes() as usize + self.dummy_bytes()
     }
 
-    /// Encode the command header (opcode + address + dummy bytes) into a buffer
+    /// Encode the command header (opcode + address + dummy bytes) into a buffer.
     ///
     /// This is a convenience method for programmer implementations to avoid
     /// duplicating the address encoding logic.
     ///
-    /// # Arguments
-    /// * `buf` - Buffer to write the header into. Must be at least `header_len()` bytes.
-    ///
-    /// # Returns
-    /// The number of bytes written to the buffer.
-    ///
-    /// # Panics
-    /// Panics if the buffer is too small.
-    pub fn encode_header(&self, buf: &mut [u8]) -> usize {
-        let header_len = self.header_len();
-        assert!(
-            buf.len() >= header_len,
-            "buffer too small: need {} bytes, got {}",
-            header_len,
-            buf.len()
-        );
+    /// Returns the number of bytes written to `buf`, or `None` if `buf` is
+    /// shorter than [`Self::header_len`].
+    pub fn encode_header(&self, buf: &mut [u8]) -> Option<usize> {
+        let (first, rest) = buf.split_first_mut()?;
+        *first = self.opcode;
 
-        let mut offset = 0;
-
-        // Opcode
-        buf[offset] = self.opcode;
-        offset += 1;
-
-        // Address (if present)
-        offset += self.address.encode(&mut buf[offset..]);
-
-        // Dummy bytes (filled with 0xFF)
+        let addr_len = self.address.encode(rest)?;
         let dummy_bytes = self.dummy_bytes();
-        buf[offset..offset + dummy_bytes].fill(0xFF);
-        offset += dummy_bytes;
+        let dummy = rest.get_mut(addr_len..addr_len.checked_add(dummy_bytes)?)?;
+        dummy.fill(0xFF);
 
-        offset
+        1usize.checked_add(addr_len)?.checked_add(dummy_bytes)
     }
 
     /// Prepare a single-I/O outbound byte frame (`opcode + address + dummy + write_data`).
@@ -250,9 +230,16 @@ impl<'a> SpiCommand<'a> {
         }
 
         let header_len = self.header_len();
-        let mut frame = alloc::vec![0u8; header_len + self.write_data.len()];
-        self.encode_header(&mut frame);
-        frame[header_len..].copy_from_slice(self.write_data);
+        let total = header_len
+            .checked_add(self.write_data.len())
+            .ok_or(crate::error::Error::SpiTransferFailed)?;
+        let mut frame = alloc::vec![0u8; total];
+        if self.encode_header(&mut frame) != Some(header_len) {
+            return Err(crate::error::Error::SpiTransferFailed);
+        }
+        if let Some(payload) = frame.get_mut(header_len..) {
+            payload.copy_from_slice(self.write_data);
+        }
         Ok(frame)
     }
 }
@@ -306,7 +293,7 @@ mod tests {
         assert_eq!(quad_io.header_len(), 1 + 3 + 3);
 
         let mut hdr = [0u8; 7];
-        assert_eq!(quad_io.encode_header(&mut hdr), 7);
+        assert_eq!(quad_io.encode_header(&mut hdr), Some(7));
         assert_eq!(hdr, [0xEB, 0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF]);
     }
 

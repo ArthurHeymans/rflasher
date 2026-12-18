@@ -55,11 +55,9 @@ async fn write_status<M: SpiMaster + ?Sized>(
         None => return Err(Error::ChipNotSupported),
     }
     let data = [sr1 & !3, sr2.unwrap_or(0)];
+    let payload: &[u8] = if sr2.is_some() { &data } else { &data[..1] };
     master
-        .execute(&mut SpiCommand::write_reg(
-            0x01,
-            &data[..if sr2.is_some() { 2 } else { 1 }],
-        ))
+        .execute(&mut SpiCommand::write_reg(0x01, payload))
         .await?;
     // Some parts do not assert WIP immediately after WRSR (flashprog uses 100ms).
     master.delay_us(100_000).await;
@@ -175,15 +173,19 @@ pub(crate) async fn prepare<M: SpiMaster + ?Sized>(
     };
     let saved = if bpr_len != 0 {
         let mut bytes = [0; 18];
+        let bpr_buf = bytes.get_mut(..bpr_len).ok_or(Error::ChipNotSupported)?;
         master
-            .execute(&mut SpiCommand::read_reg(0x72, &mut bytes[..bpr_len]))
+            .execute(&mut SpiCommand::read_reg(0x72, bpr_buf))
             .await?;
         // The first two bytes contain alternating read/write locks for the
         // eight parameter blocks. ULBPR clears write locks only.
-        if bytes[..2].iter().any(|b| b & 0xaa != 0) {
+        if (bytes[0] | bytes[1]) & 0xaa != 0 {
             return Err(Error::WriteProtected);
         }
-        if bytes[..bpr_len].iter().all(|b| *b == 0) {
+        if bytes
+            .get(..bpr_len)
+            .is_some_and(|slice| slice.iter().all(|b| *b == 0))
+        {
             return Ok(SavedProtection::Unchanged);
         }
         SavedProtection::Sst26 {
@@ -263,7 +265,12 @@ pub(crate) async fn prepare<M: SpiMaster + ?Sized>(
                 sector_protection(master, 0x3c, i * 4096, &mut value).await?;
                 match value[0] {
                     0 => {}
-                    0xff => sectors[i as usize / 8] |= 1 << (i % 8),
+                    0xff => {
+                        let slot = sectors
+                            .get_mut(i as usize / 8)
+                            .ok_or(Error::ChipNotSupported)?;
+                        *slot |= 1 << (i % 8);
+                    }
                     _ => return Err(Error::WriteProtected),
                 }
             }
@@ -292,10 +299,14 @@ pub(crate) async fn prepare<M: SpiMaster + ?Sized>(
             SavedProtection::Sst26 { len, .. } => {
                 protocol::sst26_global_unprotect(master).await?;
                 let mut bytes = [0; 18];
+                let bpr_buf = bytes.get_mut(..*len).ok_or(Error::ChipNotSupported)?;
                 master
-                    .execute(&mut SpiCommand::read_reg(0x72, &mut bytes[..*len]))
+                    .execute(&mut SpiCommand::read_reg(0x72, bpr_buf))
                     .await?;
-                if bytes[..*len].iter().any(|b| *b != 0) {
+                if bytes
+                    .get(..*len)
+                    .is_none_or(|slice| slice.iter().any(|b| *b != 0))
+                {
                     return Err(Error::WriteProtected);
                 }
             }
@@ -304,7 +315,8 @@ pub(crate) async fn prepare<M: SpiMaster + ?Sized>(
                     SavedProtection::Status { sr2, .. } => *sr2,
                     _ => None,
                 };
-                let (bp, lock, _, preserve) = unlock.status_masks().unwrap();
+                let (bp, lock, _, preserve) =
+                    unlock.status_masks().ok_or(Error::ChipNotSupported)?;
                 if sr1 & lock != 0 {
                     // Atmel: clearing SPRL must not also change sector protection.
                     let value = if unlock == Unlock::At2x {
@@ -359,7 +371,11 @@ async fn restore<M: SpiMaster + ?Sized>(
     match saved {
         SavedProtection::Unchanged => Ok(()),
         SavedProtection::Status { sr1, sr2 } => {
-            let (_, _, wp, _) = ctx.chip.unlock.status_masks().unwrap();
+            let (_, _, wp, _) = ctx
+                .chip
+                .unlock
+                .status_masks()
+                .ok_or(Error::ChipNotSupported)?;
             let mask = !(3 | wp | ctx.chip.unlock.error_mask());
             if protocol::read_status1(master).await? & mask == sr1 & mask
                 && (sr2.is_none() || Some(protocol::read_status2(master).await?) == sr2)
@@ -402,7 +418,11 @@ async fn restore<M: SpiMaster + ?Sized>(
                 return Err(Error::WriteProtected);
             }
             for i in 0..count {
-                let protected = sectors[i as usize / 8] & (1 << (i % 8)) != 0;
+                let byte = sectors
+                    .get(i as usize / 8)
+                    .copied()
+                    .ok_or(Error::ChipNotSupported)?;
+                let protected = byte & (1 << (i % 8)) != 0;
                 let mut value = [0];
                 sector_protection(master, 0x3c, i * 4096, &mut value).await?;
                 if (value[0] == 0xff) != protected {
@@ -429,16 +449,18 @@ async fn restore<M: SpiMaster + ?Sized>(
             Ok(())
         }
         SavedProtection::Sst26 { bytes, len } => {
+            let saved_slice = bytes.get(..len).ok_or(Error::ChipNotSupported)?;
             protocol::write_enable(master).await?;
             master
-                .execute(&mut SpiCommand::write_reg(0x42, &bytes[..len]))
+                .execute(&mut SpiCommand::write_reg(0x42, saved_slice))
                 .await?;
             protocol::wait_ready(master, 10_000, 5_000_000).await?;
             let mut actual = [0; 18];
+            let actual_buf = actual.get_mut(..len).ok_or(Error::ChipNotSupported)?;
             master
-                .execute(&mut SpiCommand::read_reg(0x72, &mut actual[..len]))
+                .execute(&mut SpiCommand::read_reg(0x72, actual_buf))
                 .await?;
-            if actual[..len] != bytes[..len] {
+            if actual.get(..len) != Some(saved_slice) {
                 return Err(Error::WriteProtected);
             }
             Ok(())

@@ -10,7 +10,7 @@
 //! Ported from flashprog's `amd_rom3read.c`.
 
 use crate::error::InternalError;
-use crate::host::{HostAccess, MmioAccess};
+use crate::host::{AlignedReadWidth, HostAccess, MmioAccess};
 use rflasher_core::chip::{EraseBlock, WriteGranularity};
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
 use rflasher_core::flash::FlashDevice;
@@ -201,7 +201,7 @@ impl<M: MmioAccess + Send> FlashDevice for AmdRom3Flash<M> {
         }
         // Top-aligned decoding within the 64 MiB ROM3 window, matching flashprog.
         let start = (ROM3_LEN - self.size as usize) + addr as usize;
-        self.rom3.read_aligned(start, buf, 8);
+        self.rom3.read_aligned(start, buf, AlignedReadWidth::Bytes8);
         Ok(())
     }
 
@@ -248,8 +248,8 @@ fn check_4ba<S: MmioAccess>(spibar: &S) -> Result<(), InternalError> {
 fn compare64<A: MmioAccess, B: MmioAccess>(a: &A, off_a: usize, b: &B, off_b: usize) -> bool {
     let mut buf_a = [0u8; 64];
     let mut buf_b = [0u8; 64];
-    a.read_aligned(off_a, &mut buf_a, 8);
-    b.read_aligned(off_b, &mut buf_b, 8);
+    a.read_aligned(off_a, &mut buf_a, AlignedReadWidth::Bytes8);
+    b.read_aligned(off_b, &mut buf_b, AlignedReadWidth::Bytes8);
     buf_a != buf_b
 }
 

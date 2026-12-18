@@ -224,10 +224,10 @@ impl<H: HostAccess> IchSpiController<H> {
             let spare = [JEDEC_REMS, JEDEC_RES, JEDEC_CE_C7, JEDEC_CE_60]
                 .into_iter()
                 .find_map(|spare| opcodes.opcode.iter().position(|op| op.opcode == spare));
-            let Some(spare) = spare else {
+            let Some(slot) = spare.and_then(|idx| opcodes.opcode.get_mut(idx)) else {
                 continue;
             };
-            opcodes.opcode[spare] = Opcode {
+            *slot = Opcode {
                 opcode,
                 spi_type: SPI_OPCODE_TYPE_READ_NO_ADDRESS,
                 atomic: 0,
@@ -284,7 +284,10 @@ impl<H: HostAccess> IchSpiController<H> {
     #[allow(dead_code)]
     pub(super) fn get_opcode_type(&self, opcode: u8) -> Option<u8> {
         let idx = self.find_opcode_index(opcode)?;
-        self.opcodes.as_ref().map(|ops| ops.opcode[idx].spi_type)
+        self.opcodes
+            .as_ref()
+            .and_then(|ops| ops.opcode.get(idx))
+            .map(|op| op.spi_type)
     }
 
     // Software sequencing emits only three address bytes. Validate the whole

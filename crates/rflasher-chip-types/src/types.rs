@@ -148,10 +148,9 @@ impl EraseBlock {
 
     /// Get the uniform block size (only valid if is_uniform() is true)
     pub fn uniform_size(&self) -> Option<u32> {
-        if self.is_uniform() {
-            Some(self.regions[0].size)
-        } else {
-            None
+        match self.regions.as_slice() {
+            [region] => Some(region.size),
+            _ => None,
         }
     }
 
@@ -173,8 +172,7 @@ impl EraseBlock {
     #[must_use]
     pub fn is_chip_erase(&self) -> bool {
         matches!(self.opcode, 0x60 | 0x62 | 0xC7)
-            && self.regions.len() == 1
-            && self.regions[0].count == 1
+            && matches!(self.regions.as_slice(), [region] if region.count == 1)
     }
 
     /// Get the block size only at a physical erase-block boundary.

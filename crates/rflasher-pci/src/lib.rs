@@ -14,6 +14,17 @@ pub use pci_types::{
     BaseClass, DeviceId, DeviceRevision, Interface, PciAddress, SubClass, VendorId,
 };
 
+/// Construct a [`PciAddress`] if `device < 32` and `function < 8`.
+///
+/// Unlike [`PciAddress::new`], this never panics on out-of-range fields.
+pub fn try_pci_address(segment: u16, bus: u8, device: u8, function: u8) -> Option<PciAddress> {
+    if device < 32 && function < 8 {
+        Some(PciAddress::new(segment, bus, device, function))
+    } else {
+        None
+    }
+}
+
 /// A PCI function discovered by a platform-specific enumerator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciDevice {
@@ -200,13 +211,11 @@ impl PciConfigAccess for Ecam {
 
 impl pci_types::ConfigRegionAccess for Ecam {
     unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
-        self.read32(address, offset)
-            .expect("invalid ECAM read through pci_types")
+        self.read32(address, offset).unwrap_or(u32::MAX)
     }
 
     unsafe fn write(&self, address: PciAddress, offset: u16, value: u32) {
-        self.write32(address, offset, value)
-            .expect("invalid ECAM write through pci_types");
+        let _ = self.write32(address, offset, value);
     }
 }
 

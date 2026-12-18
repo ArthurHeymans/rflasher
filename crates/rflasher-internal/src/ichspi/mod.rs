@@ -201,7 +201,10 @@ const HWSEQ_BERASE_SIZES: [u32; 4] = [256, 4 * 1024, 8 * 1024, 64 * 1024];
 
 /// Decode the erase block size from an HSFS value
 fn berase_block_size(hsfs: u16) -> u32 {
-    HWSEQ_BERASE_SIZES[usize::from((hsfs & HSFS_BERASE) >> HSFS_BERASE_OFF)]
+    HWSEQ_BERASE_SIZES
+        .get(usize::from((hsfs & HSFS_BERASE) >> HSFS_BERASE_OFF))
+        .copied()
+        .unwrap_or(HWSEQ_ONLY_4K_ERASE_SIZE)
 }
 
 /// The single erase block size to plan erases with, given the sizes the
@@ -586,11 +589,11 @@ impl<H: HostAccess> IchSpiController<H> {
         if before == after {
             return;
         }
-        if self.change_count == self.changes.len() {
+        let Some(slot) = self.changes.get_mut(self.change_count) else {
             log::warn!("SPI configuration journal full; not changing register {offset:#x}");
             return;
-        }
-        self.changes[self.change_count] = Some(RegisterChange {
+        };
+        *slot = Some(RegisterChange {
             offset,
             width,
             before,
@@ -647,20 +650,26 @@ impl<H: HostAccess> IchSpiController<H> {
         };
         let end = self.change_count;
         for i in (start..end).rev() {
-            if let Some(change) = self.changes[i]
+            let change = self.changes.get(i).and_then(|slot| *slot);
+            if let Some(change) = change
                 && self.restore_change(&change, dlock)
+                && let Some(slot) = self.changes.get_mut(i)
             {
-                self.changes[i] = None;
+                *slot = None;
             }
         }
         // Keep what is left, in order.
-        self.change_count = (start..end).fold(start, |kept, i| match self.changes[i].take() {
-            Some(change) => {
-                self.changes[kept] = Some(change);
-                kept + 1
+        let mut kept = start;
+        for i in start..end {
+            let taken = self.changes.get_mut(i).and_then(Option::take);
+            if let Some(change) = taken
+                && let Some(dst) = self.changes.get_mut(kept)
+            {
+                *dst = Some(change);
+                kept += 1;
             }
-            None => kept,
-        });
+        }
+        self.change_count = kept;
         self.change_count == start
     }
 
@@ -1201,7 +1210,7 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
         // Build the write array for swseq_send_command
         // Format: opcode + [address bytes] + [write data]
         let mut writearr = [0u8; 68]; // 1 opcode + 3 addr + 64 data max
-        let mut write_len = 0;
+        let mut write_len: usize = 0;
 
         // Opcode is always first
         writearr[0] = cmd.opcode;
@@ -1229,19 +1238,27 @@ impl<H: HostAccess> Controller for IchSpiController<H> {
         // Add write data if present
         if !cmd.write_data.is_empty() {
             let data_len = cmd.write_data.len();
-            if write_len + data_len > 68 {
+            let Some(new_len) = write_len.checked_add(data_len) else {
                 log::debug!("Write data too long for Intel swseq");
                 return Err(CoreError::IoError);
+            };
+            let Some(payload_dst) = writearr.get_mut(write_len..new_len) else {
+                log::debug!("Write data too long for Intel swseq");
+                return Err(CoreError::IoError);
+            };
+            for (d, &s) in payload_dst.iter_mut().zip(cmd.write_data) {
+                *d = s;
             }
-            writearr[write_len..write_len + data_len].copy_from_slice(cmd.write_data);
-            write_len += data_len;
+            write_len = new_len;
         }
+
+        let frame = writearr.get(..write_len).ok_or(CoreError::IoError)?;
 
         // Execute the command - route to appropriate swseq implementation
         let result = if self.generation == IchChipset::Ich7 {
-            self.ich7_swseq_send_command_after(&writearr[..write_len], cmd.read_buf, preop, false)
+            self.ich7_swseq_send_command_after(frame, cmd.read_buf, preop, false)
         } else {
-            self.swseq_send_command_after(&writearr[..write_len], cmd.read_buf, preop, false)
+            self.swseq_send_command_after(frame, cmd.read_buf, preop, false)
         };
         result.map_err(InternalError::to_core_error)
     }

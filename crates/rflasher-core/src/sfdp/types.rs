@@ -184,7 +184,7 @@ impl SfdpHeader {
     ///
     /// Expects 8 bytes in little-endian format.
     pub fn parse(data: &[u8; 8]) -> Self {
-        let wire = HeaderWire::ref_from_bytes(data).expect("fixed eight-byte wire header");
+        let wire: &HeaderWire = zerocopy::transmute_ref!(data);
         Self {
             signature: wire.signature.get(),
             revision: SfdpRevision {
@@ -229,7 +229,7 @@ impl ParameterHeader {
     ///
     /// Expects 8 bytes in little-endian format.
     pub fn parse(data: &[u8; 8]) -> Self {
-        let wire = ParameterWire::ref_from_bytes(data).expect("fixed eight-byte parameter header");
+        let wire: &ParameterWire = zerocopy::transmute_ref!(data);
         Self {
             id: u16::from_le_bytes([wire.id_lsb, wire.id_msb]),
             revision: SfdpRevision {

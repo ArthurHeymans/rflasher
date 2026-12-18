@@ -40,7 +40,7 @@ fn addressed_header(opcode: u8, opcode_4b: u8, spi_addr: WireAddress) -> ([u8; 5
     };
     let mut header = [0; 5];
     header[0] = op;
-    let addr_len = spi_addr.encode(&mut header[1..]);
+    let addr_len = spi_addr.encode(&mut header[1..]).unwrap_or(0);
     (header, 1 + addr_len)
 }
 

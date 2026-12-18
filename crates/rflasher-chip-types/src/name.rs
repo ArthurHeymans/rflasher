@@ -47,15 +47,21 @@ fn closing_paren(s: &[u8]) -> Option<usize> {
 
 /// Whether one alternative (no top-level `/`) matches all of `name`
 fn alternative_matches(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.first() {
-        None => name.is_empty(),
-        Some(b'(') => {
+    let Some((&first, pat_rest)) = pattern.split_first() else {
+        return name.is_empty();
+    };
+    match first {
+        b'(' => {
             // A group without a matching parenthesis is taken literally.
             let Some(close) = closing_paren(pattern) else {
-                return name.first().is_some_and(|c| c.eq_ignore_ascii_case(&b'('))
-                    && alternative_matches(&pattern[1..], &name[1..]);
+                return name.split_first().is_some_and(|(c, name_rest)| {
+                    c.eq_ignore_ascii_case(&b'(') && alternative_matches(pat_rest, name_rest)
+                });
             };
-            let (inner, rest) = (&pattern[1..close], &pattern[close + 1..]);
+            let Some(inner) = pattern.get(1..close) else {
+                return false;
+            };
+            let rest = pattern.get(close + 1..).unwrap_or(&[]);
             let first_end = find_top_level(inner, b'/');
             // `(X)` is optional; `(X/Y)` is a required choice unless the
             // first alternative is empty.
@@ -64,14 +70,18 @@ fn alternative_matches(pattern: &[u8], name: &[u8]) -> bool {
             let mut choices = inner;
             loop {
                 let (choice, remaining) = match find_top_level(choices, b'/') {
-                    Some(end) => (&choices[..end], Some(&choices[end + 1..])),
+                    Some(end) => (
+                        choices.get(..end).unwrap_or(&[]),
+                        Some(choices.get(end + 1..).unwrap_or(&[])),
+                    ),
                     None => (choices, None),
                 };
                 // The choice consumes some prefix of `name`; the rest of the
                 // pattern must match what is left.
                 if (0..=name.len()).any(|split| {
-                    alternative_matches(choice, &name[..split])
-                        && alternative_matches(rest, &name[split..])
+                    name.split_at_checked(split).is_some_and(|(head, tail)| {
+                        alternative_matches(choice, head) && alternative_matches(rest, tail)
+                    })
                 }) {
                     return true;
                 }
@@ -82,11 +92,12 @@ fn alternative_matches(pattern: &[u8], name: &[u8]) -> bool {
             }
             optional && alternative_matches(rest, name)
         }
-        Some(b'.') => !name.is_empty() && alternative_matches(&pattern[1..], &name[1..]),
-        Some(c) => {
-            name.first().is_some_and(|n| n.eq_ignore_ascii_case(c))
-                && alternative_matches(&pattern[1..], &name[1..])
-        }
+        b'.' => name
+            .split_first()
+            .is_some_and(|(_, name_rest)| alternative_matches(pat_rest, name_rest)),
+        c => name.split_first().is_some_and(|(n, name_rest)| {
+            n.eq_ignore_ascii_case(&c) && alternative_matches(pat_rest, name_rest)
+        }),
     }
 }
 
@@ -99,7 +110,10 @@ pub fn name_matches(pattern: &str, wanted: &str) -> bool {
     let mut rest = pattern.as_bytes();
     loop {
         let (alternative, remaining) = match find_top_level(rest, b'/') {
-            Some(end) => (&rest[..end], Some(&rest[end + 1..])),
+            Some(end) => (
+                rest.get(..end).unwrap_or(&[]),
+                Some(rest.get(end + 1..).unwrap_or(&[])),
+            ),
             None => (rest, None),
         };
         if alternative_matches(alternative, wanted) {
