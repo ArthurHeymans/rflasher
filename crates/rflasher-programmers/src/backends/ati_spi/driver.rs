@@ -100,7 +100,10 @@ fn prepare_command(cmd: &SpiCommand<'_>) -> CoreResult<PreparedCommand> {
         // Read them along with the response and discard the leading bytes.
         let mut header = [0; 4];
         header[0] = cmd.opcode;
-        let address_bytes = cmd.address.encode(&mut header[1..]);
+        let address_bytes = cmd
+            .address
+            .encode(&mut header[1..])
+            .ok_or(CoreError::SpiTransferFailed)?;
         Ok(PreparedCommand {
             write: header[..1 + address_bytes].to_vec(),
             receive_len: dummy_bytes + cmd.read_buf.len(),
@@ -112,7 +115,9 @@ fn prepare_command(cmd: &SpiCommand<'_>) -> CoreResult<PreparedCommand> {
             return Err(CoreError::SpiTransferFailed);
         }
         let mut write = vec![0; len];
-        let header_len = cmd.encode_header(&mut write);
+        let header_len = cmd
+            .encode_header(&mut write)
+            .ok_or(CoreError::SpiTransferFailed)?;
         write[header_len..].copy_from_slice(cmd.write_data);
         Ok(PreparedCommand {
             write,

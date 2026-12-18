@@ -236,31 +236,26 @@ impl<H: HostAccess> IchSpiController<H> {
     /// Optimized to read full 32-bit words and extract bytes.
     #[inline(always)]
     pub(super) fn ich7_read_data(&self, buf: &mut [u8]) {
-        let len = buf.len();
         let mut offset = 0;
+        let (chunks, rem) = buf.as_chunks_mut::<4>();
 
         // Process full 32-bit words
-        while offset + 4 <= len {
-            let temp = self.spibar.read32(self.ich7_swseq.spid0 + offset);
-            buf[offset] = temp as u8;
-            buf[offset + 1] = (temp >> 8) as u8;
-            buf[offset + 2] = (temp >> 16) as u8;
-            buf[offset + 3] = (temp >> 24) as u8;
+        for chunk in chunks {
+            *chunk = self
+                .spibar
+                .read32(self.ich7_swseq.spid0 + offset)
+                .to_le_bytes();
             offset += 4;
         }
 
         // Handle remaining bytes (0-3)
-        if offset < len {
-            let temp = self.spibar.read32(self.ich7_swseq.spid0 + offset);
-            let remaining = len - offset;
-            if remaining > 0 {
-                buf[offset] = temp as u8;
-            }
-            if remaining > 1 {
-                buf[offset + 1] = (temp >> 8) as u8;
-            }
-            if remaining > 2 {
-                buf[offset + 2] = (temp >> 16) as u8;
+        if !rem.is_empty() {
+            let temp = self
+                .spibar
+                .read32(self.ich7_swseq.spid0 + offset)
+                .to_le_bytes();
+            for (dst, src) in rem.iter_mut().zip(temp) {
+                *dst = src;
             }
         }
     }
@@ -268,37 +263,24 @@ impl<H: HostAccess> IchSpiController<H> {
     /// Fill ICH7 SPID registers with data
     #[inline(always)]
     pub(super) fn ich7_fill_data(&self, data: &[u8]) {
-        let len = data.len();
-        if len == 0 {
-            return;
-        }
-
         let mut offset = 0;
+        let (chunks, rem) = data.as_chunks::<4>();
 
         // Process full 32-bit words
-        while offset + 4 <= len {
-            let temp = (data[offset] as u32)
-                | ((data[offset + 1] as u32) << 8)
-                | ((data[offset + 2] as u32) << 16)
-                | ((data[offset + 3] as u32) << 24);
-            self.spibar.write32(self.ich7_swseq.spid0 + offset, temp);
+        for chunk in chunks {
+            self.spibar
+                .write32(self.ich7_swseq.spid0 + offset, u32::from_le_bytes(*chunk));
             offset += 4;
         }
 
         // Handle remaining bytes (0-3)
-        if offset < len {
-            let mut temp: u32 = 0;
-            let remaining = len - offset;
-            if remaining > 0 {
-                temp |= data[offset] as u32;
+        if !rem.is_empty() {
+            let mut bytes = [0u8; 4];
+            for (dst, &src) in bytes.iter_mut().zip(rem) {
+                *dst = src;
             }
-            if remaining > 1 {
-                temp |= (data[offset + 1] as u32) << 8;
-            }
-            if remaining > 2 {
-                temp |= (data[offset + 2] as u32) << 16;
-            }
-            self.spibar.write32(self.ich7_swseq.spid0 + offset, temp);
+            self.spibar
+                .write32(self.ich7_swseq.spid0 + offset, u32::from_le_bytes(bytes));
         }
     }
 
@@ -438,11 +420,9 @@ impl<H: HostAccess> IchSpiController<H> {
         preop: Option<u8>,
         allow_unknown: bool,
     ) -> Result<(), InternalError> {
-        if writearr.is_empty() {
-            return Err(InternalError::Io("Empty write array"));
-        }
-
-        let opcode = writearr[0];
+        let (&opcode, payload) = writearr
+            .split_first()
+            .ok_or(InternalError::Io("Empty write array"))?;
         let writecnt = writearr.len();
         let readcnt = readarr.len();
 
@@ -453,14 +433,17 @@ impl<H: HostAccess> IchSpiController<H> {
             InternalError::NotSupported("Opcode not available in OPMENU")
         })?;
 
-        // Invariant: init() always populates `opcodes` before the controller
-        // is returned; find_opcode_index() above already returns an error if
-        // it were somehow absent.
         let opcodes = self
             .opcodes
             .as_ref()
-            .expect("opcodes initialized by IchSpiController::init");
-        let spi_type = opcodes.opcode[opcode_index].spi_type;
+            .ok_or(InternalError::NotSupported("Opcode table not initialized"))?;
+        let spi_type = opcodes
+            .opcode
+            .get(opcode_index)
+            .ok_or(InternalError::NotSupported(
+                "Opcode not available in OPMENU",
+            ))?
+            .spi_type;
 
         // Validate command format based on opcode type
         match spi_type {
@@ -490,18 +473,22 @@ impl<H: HostAccess> IchSpiController<H> {
 
         // Extract address and data based on opcode type
         let (addr, data_slice, is_write): (u32, &[u8], bool) = match spi_type {
-            SPI_OPCODE_TYPE_WRITE_NO_ADDRESS => (0, &writearr[1..], true),
+            SPI_OPCODE_TYPE_WRITE_NO_ADDRESS => (0, payload, true),
             SPI_OPCODE_TYPE_WRITE_WITH_ADDRESS => {
-                let addr = ((writearr[1] as u32) << 16)
-                    | ((writearr[2] as u32) << 8)
-                    | (writearr[3] as u32);
-                (addr, &writearr[4..], true)
+                let [a0, a1, a2, rest @ ..] = payload else {
+                    return Err(InternalError::Io(
+                        "Write with address requires at least 4 write bytes",
+                    ));
+                };
+                (u32::from_be_bytes([0, *a0, *a1, *a2]), rest, true)
             }
             SPI_OPCODE_TYPE_READ_WITH_ADDRESS => {
-                let addr = ((writearr[1] as u32) << 16)
-                    | ((writearr[2] as u32) << 8)
-                    | (writearr[3] as u32);
-                (addr, &[], false)
+                let [a0, a1, a2] = payload else {
+                    return Err(InternalError::Io(
+                        "Read with address requires exactly 4 write bytes",
+                    ));
+                };
+                (u32::from_be_bytes([0, *a0, *a1, *a2]), &[], false)
             }
             SPI_OPCODE_TYPE_READ_NO_ADDRESS => (0, &[], false),
             _ => (0, &[], false),
@@ -530,11 +517,19 @@ impl<H: HostAccess> IchSpiController<H> {
         if is_write {
             let mut data_buf: [u8; 64] = [0; 64];
             let len = data_slice.len().min(64);
-            data_buf[..len].copy_from_slice(&data_slice[..len]);
-            self.swseq_run_opcode(ich7, opcode, addr, &mut data_buf[..len], true, atomic)
+            let dst = data_buf
+                .get_mut(..len)
+                .ok_or(InternalError::Io("Data length exceeds swseq maximum"))?;
+            for (d, &s) in dst.iter_mut().zip(data_slice) {
+                *d = s;
+            }
+            self.swseq_run_opcode(ich7, opcode, addr, dst, true, atomic)
         } else {
             let len = readcnt.min(64);
-            self.swseq_run_opcode(ich7, opcode, addr, &mut readarr[..len], false, 0)
+            let dst = readarr
+                .get_mut(..len)
+                .ok_or(InternalError::Io("Data length exceeds swseq maximum"))?;
+            self.swseq_run_opcode(ich7, opcode, addr, dst, false, 0)
         }
     }
 
@@ -552,18 +547,20 @@ impl<H: HostAccess> IchSpiController<H> {
             return Err(InternalError::NotSupported("No read opcode available"));
         }
 
-        let len = buf.len();
-        let mut offset = 0;
+        let mut rest = buf;
         let mut current_addr = addr;
 
-        while offset < len {
+        while !rest.is_empty() {
             // Avoid transfers that cross 4 KiB boundaries. The ICH SPI
             // controller is known to fail on some platforms when a single
             // transaction spans such a boundary; coreboot applies the same
             // restriction in its Intel common SPI driver.
-            let remaining = len - offset;
+            let remaining = rest.len();
             let boundary_remaining = 0x1000 - (current_addr as usize & 0xfff);
             let block_len = remaining.min(Self::SWSEQ_MAX_DATA).min(boundary_remaining);
+            let (chunk, tail) = rest
+                .split_at_mut_checked(block_len)
+                .ok_or(InternalError::Io("Flash read outside buffer bounds"))?;
 
             let writearr = [
                 JEDEC_READ,
@@ -572,15 +569,9 @@ impl<H: HostAccess> IchSpiController<H> {
                 (current_addr & 0xff) as u8,
             ];
 
-            self.swseq_send_command_impl(
-                ich7,
-                &writearr,
-                &mut buf[offset..offset + block_len],
-                None,
-                false,
-            )?;
+            self.swseq_send_command_impl(ich7, &writearr, chunk, None, false)?;
 
-            offset += block_len;
+            rest = tail;
             current_addr += block_len as u32;
         }
 
@@ -601,29 +592,40 @@ impl<H: HostAccess> IchSpiController<H> {
         let len = data.len();
         // Refuse before the first page, not part-way through.
         self.check_range(FlashAccess::Modify, addr, len as u64)?;
-        let mut offset = 0;
+        let mut rest = data;
         let mut current_addr = addr;
 
-        while offset < len {
+        while !rest.is_empty() {
             // Max 64 bytes per transfer, but also respect page boundaries (256 bytes)
-            let remaining = len - offset;
+            let remaining = rest.len();
             let page_remaining = 256 - (current_addr as usize & 0xff);
             let block_len = remaining.min(Self::SWSEQ_MAX_DATA).min(page_remaining);
+            let (chunk, tail) = rest
+                .split_at_checked(block_len)
+                .ok_or(InternalError::Io("Flash write outside buffer bounds"))?;
 
             let mut writearr = [0u8; 68]; // 4 header + 64 data max
             writearr[0] = JEDEC_BYTE_PROGRAM;
             writearr[1] = ((current_addr >> 16) & 0xff) as u8;
             writearr[2] = ((current_addr >> 8) & 0xff) as u8;
             writearr[3] = (current_addr & 0xff) as u8;
-            writearr[4..4 + block_len].copy_from_slice(&data[offset..offset + block_len]);
+            let payload_dst = writearr
+                .get_mut(4..4 + block_len)
+                .ok_or(InternalError::Io("Data length exceeds swseq maximum"))?;
+            for (d, &s) in payload_dst.iter_mut().zip(chunk) {
+                *d = s;
+            }
+            let frame = writearr
+                .get(..4 + block_len)
+                .ok_or(InternalError::Io("Data length exceeds swseq maximum"))?;
 
             // Send program command (WREN is handled automatically via atomic mode)
-            self.swseq_send_command_impl(ich7, &writearr[..4 + block_len], &mut [], None, false)?;
+            self.swseq_send_command_impl(ich7, frame, &mut [], None, false)?;
 
             // Wait for programming to complete by polling status register
             self.swseq_wait_wip_impl(ich7)?;
 
-            offset += block_len;
+            rest = tail;
             current_addr += block_len as u32;
         }
 

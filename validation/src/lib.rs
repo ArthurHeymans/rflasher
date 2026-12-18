@@ -27,7 +27,9 @@ fn transfer_range() {
             let expected = u128::from(start) + offset as u128;
             assert_eq!(u128::from(address.value()), expected);
             let mut buf = [0; 4];
-            let n = address.encode(&mut buf);
+            let n = address
+                .encode(&mut buf)
+                .expect("4-byte buffer fits address");
             assert_eq!(n, range.address_bytes());
             assert_eq!(
                 u128::from(u32::from_be_bytes(buf) >> ((4 - n) * 8)),

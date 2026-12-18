@@ -31,7 +31,7 @@ use crate::controller::Controller;
 use crate::error::InternalError;
 #[cfg(all(feature = "std", target_os = "linux"))]
 use crate::host::LinuxHost;
-use crate::host::{HostAccess, MmioAccess};
+use crate::host::{AlignedReadWidth, HostAccess, MmioAccess};
 use rflasher_core::chip::FlashChip;
 use rflasher_core::error::{Error as CoreError, Result as CoreResult};
 use rflasher_core::flash::AddressMode;
@@ -343,7 +343,8 @@ impl<H: HostAccess> Spi100Controller<H> {
 
     /// Read multiple bytes from SPI register (FIFO).
     fn readn(&self, reg: usize, data: &mut [u8]) {
-        self.spibar.read_aligned(reg, data, 4);
+        self.spibar
+            .read_aligned(reg, data, AlignedReadWidth::Bytes4);
     }
 
     /// Check read/write byte counts
@@ -377,23 +378,27 @@ impl<H: HostAccess> Spi100Controller<H> {
 
         self.check_readwritecnt(writecnt, readcnt)?;
 
+        let (&opcode, payload) = writearr.split_first().ok_or(InternalError::Io(
+            "SPI controller needs to send at least 1 byte",
+        ))?;
+
         // First "command" byte is sent separately
-        self.write8(regs::CMD_CODE, writearr[0]);
-        self.write8(regs::TX_BYTE_COUNT, (writecnt - 1) as u8);
+        self.write8(regs::CMD_CODE, opcode);
+        self.write8(regs::TX_BYTE_COUNT, payload.len() as u8);
         self.write8(regs::RX_BYTE_COUNT, readcnt as u8);
 
         // Write remaining bytes to FIFO
-        if writecnt > 1 {
-            self.writen(regs::FIFO_BASE, &writearr[1..]);
+        if !payload.is_empty() {
+            self.writen(regs::FIFO_BASE, payload);
         }
 
         // Check if the command/address is allowed
         let spi_cntrl0 = self.read32(regs::SPI_CNTRL0);
         if spi_cntrl0 & spi_cntrl0_bits::ILLEGAL_ACCESS != 0 {
-            log::error!("Illegal access for opcode {:#04x}", writearr[0]);
+            log::error!("Illegal access for opcode {:#04x}", opcode);
             return Err(InternalError::Io("Illegal SPI command"));
         } else {
-            log::trace!("Executing opcode {:#04x}", writearr[0]);
+            log::trace!("Executing opcode {:#04x}", opcode);
         }
 
         // Trigger command
@@ -440,7 +445,9 @@ impl<H: HostAccess> Spi100Controller<H> {
             .as_ref()
             .ok_or(InternalError::Io("No memory mapping available"))?;
 
-        memory.region.read_aligned(start, dst, 8);
+        memory
+            .region
+            .read_aligned(start, dst, AlignedReadWidth::Bytes8);
 
         Ok(())
     }
@@ -531,28 +538,29 @@ impl<H: HostAccess> Spi100Controller<H> {
         // Can be negative if the mapping is bigger than the chip.
         let mapped_start = chip_size as i64 - self.mapped_len() as i64;
 
-        let mut offset = 0;
+        let mut rest = buf;
         let mut current_start = start;
 
         // Use SPI100 engine for data outside the memory-mapped range
         if (current_start as i64) < mapped_start {
-            let unmapped_len = len.min((mapped_start - current_start as i64) as usize);
-            self.default_spi_read(
-                chip_size,
-                current_start,
-                &mut buf[offset..offset + unmapped_len],
-            )?;
-            offset += unmapped_len;
-            if offset == len {
+            let unmapped_len = rest
+                .len()
+                .min((mapped_start - current_start as i64) as usize);
+            let (unmapped, mapped) = rest
+                .split_at_mut_checked(unmapped_len)
+                .ok_or(InternalError::Io("Flash read outside buffer bounds"))?;
+            self.default_spi_read(chip_size, current_start, unmapped)?;
+            rest = mapped;
+            if rest.is_empty() {
                 return Ok(());
             }
             current_start += unmapped_len as u32;
         }
 
         // Use memory-mapped access for the rest
-        if offset < len {
+        if !rest.is_empty() {
             let mmap_offset = (current_start as i64 - mapped_start) as usize;
-            self.mmap_read(mmap_offset, &mut buf[offset..])?;
+            self.mmap_read(mmap_offset, rest)?;
         }
 
         Ok(())
@@ -578,15 +586,20 @@ impl<H: HostAccess> Spi100Controller<H> {
         for (i, chunk) in buf.chunks_mut(SPI100_MAX_DATA_READ).enumerate() {
             let address = range
                 .at(i * SPI100_MAX_DATA_READ)
-                .expect("chunk within validated transfer");
+                .ok_or(InternalError::Io("Flash read outside wire address range"))?;
             let mut writearr = [0u8; 5];
             writearr[0] = if four_byte {
                 opcodes::READ_4B
             } else {
                 opcodes::READ
             };
-            let n = address.encode(&mut writearr[1..]);
-            self.send_command(&writearr[..1 + n], chunk)?;
+            let n = address
+                .encode(&mut writearr[1..])
+                .ok_or(InternalError::Io("SPI100 command buffer too small"))?;
+            let cmd = writearr
+                .get(..1 + n)
+                .ok_or(InternalError::Io("SPI100 command buffer too small"))?;
+            self.send_command(cmd, chunk)?;
         }
 
         Ok(())
@@ -753,25 +766,43 @@ impl<H: HostAccess> Spi100Controller<H> {
         })?;
 
         let mut offset = 0usize;
-        while offset < data.len() {
-            let current = range.at(offset).expect("offset within validated transfer");
+        let mut rest = data;
+        while !rest.is_empty() {
+            let current = range
+                .at(offset)
+                .ok_or(InternalError::Io("Flash write outside wire address range"))?;
             let page_remaining =
                 SPI_FLASH_PAGE_SIZE - (current.value() as usize % SPI_FLASH_PAGE_SIZE);
-            let chunk_len = (data.len() - offset)
+            let chunk_len = rest
+                .len()
                 .min(SPI100_MAX_DATA_WRITE - 3)
                 .min(page_remaining);
 
             self.write_enable()?;
 
-            let chunk = &data[offset..offset + chunk_len];
+            let (chunk, tail) = rest
+                .split_at_checked(chunk_len)
+                .ok_or(InternalError::Io("Flash write outside buffer bounds"))?;
             let mut writearr = [0u8; SPI100_FIFO_SIZE + 1];
             writearr[0] = rflasher_core::spi::opcodes::PP;
-            current.encode(&mut writearr[1..4]);
-            writearr[4..4 + chunk_len].copy_from_slice(chunk);
+            let addr_len = current
+                .encode(&mut writearr[1..4])
+                .ok_or(InternalError::Io("SPI100 command buffer too small"))?;
+            let total_len = 1 + addr_len + chunk_len;
+            let payload_dst = writearr
+                .get_mut(1 + addr_len..total_len)
+                .ok_or(InternalError::Io("SPI100 command buffer too small"))?;
+            for (dst, &src) in payload_dst.iter_mut().zip(chunk) {
+                *dst = src;
+            }
+            let cmd = writearr
+                .get(..total_len)
+                .ok_or(InternalError::Io("SPI100 command buffer too small"))?;
 
-            self.send_command(&writearr[..4 + chunk_len], &mut [])?;
+            self.send_command(cmd, &mut [])?;
             self.wait_ready()?;
             offset += chunk_len;
+            rest = tail;
         }
 
         Ok(())
@@ -794,8 +825,9 @@ impl<H: HostAccess> Spi100Controller<H> {
             let mut cmd = [opcodes::SE_20; 4];
             range
                 .at(offset)
-                .expect("offset within validated transfer")
-                .encode(&mut cmd[1..]);
+                .ok_or(InternalError::Io("Flash erase outside wire address range"))?
+                .encode(&mut cmd[1..])
+                .ok_or(InternalError::Io("SPI100 command buffer too small"))?;
             self.write_enable()?;
             self.send_command(&cmd, &mut [])?;
             self.wait_ready()?;
@@ -830,10 +862,16 @@ impl<H: HostAccess> Spi100Controller<H> {
         // The FIFO must include dummy bytes (e.g. for SFDP); the command
         // engine does not insert them on our behalf.
         let mut writearr = [0u8; SPI100_FIFO_SIZE + 1];
-        let header_len = cmd.encode_header(&mut writearr);
-        writearr[header_len..write_len].copy_from_slice(cmd.write_data);
+        let header_len = cmd.encode_header(&mut writearr).ok_or(CoreError::IoError)?;
+        let payload_dst = writearr
+            .get_mut(header_len..write_len)
+            .ok_or(CoreError::IoError)?;
+        for (dst, &src) in payload_dst.iter_mut().zip(cmd.write_data) {
+            *dst = src;
+        }
+        let frame = writearr.get(..write_len).ok_or(CoreError::IoError)?;
 
-        self.send_command(&writearr[..write_len], cmd.read_buf)
+        self.send_command(frame, cmd.read_buf)
             .map_err(InternalError::to_core_error)
     }
 }

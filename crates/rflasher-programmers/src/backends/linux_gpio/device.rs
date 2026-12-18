@@ -466,7 +466,9 @@ impl LinuxGpioSpi {
         // Build the header: opcode + address + dummy bytes
         let header_len = cmd.header_len();
         let mut header = vec![0u8; header_len];
-        cmd.encode_header(&mut header);
+        if cmd.encode_header(&mut header) != Some(header_len) {
+            return Err(CoreError::SpiTransferFailed);
+        }
 
         // Configure initial data-line directions before asserting CS so a failed
         // reconfigure does not leave the chip selected.

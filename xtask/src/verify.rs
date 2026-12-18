@@ -10,6 +10,20 @@ use clap::Subcommand;
 const WORKSPACE_TEST_FEATURES: &str =
     "rflasher/linux-gpio,rflasher/ati-spi,rflasher/repl,rflasher/gen-tools";
 const FIRMWARE_MANIFEST: &str = "crates/rflasher-chips-codegen/tests/firmware/Cargo.toml";
+const PANIC_FREE_MANIFEST: &str = "validation/panic-free/Cargo.toml";
+
+const PANIC_SYMBOL_MARKERS: &[&str] = &[
+    "rust_begin_unwind",
+    "panic_is_possible",
+    "panicking",
+    "panic_fmt",
+    "panic_bounds_check",
+    "unwrap_failed",
+    "expect_failed",
+    "slice_index_fail",
+    "len_mismatch_fail",
+    "handle_alloc_error",
+];
 
 #[derive(Subcommand, Clone, Copy, Debug)]
 pub enum VerifyTarget {
@@ -21,6 +35,8 @@ pub enum VerifyTarget {
     Test,
     /// Check and test no_std / no_alloc crates
     NoStd,
+    /// Link the freestanding panic-free audit binary and check for panic symbols
+    PanicFree,
     /// Clippy and build the WASM web frontend
     Wasm,
     /// Package the workspace and validate the packaged chip database
@@ -50,6 +66,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::Clippy => run_clippy(&root),
         VerifyTarget::Test => run_tests(&root),
         VerifyTarget::NoStd => run_no_std(&root),
+        VerifyTarget::PanicFree => run_panic_free(&root),
         VerifyTarget::Wasm => run_wasm(&root),
         VerifyTarget::Package => run_package(&root),
         VerifyTarget::Miri => run_miri(&root),
@@ -136,7 +153,20 @@ where
 }
 
 fn run_fmt(root: &Path) -> Result<(), String> {
-    run_cmd(root, &cargo(), ["fmt", "--all", "--", "--check"], &[])
+    let cargo_bin = cargo();
+    run_cmd(root, &cargo_bin, ["fmt", "--all", "--", "--check"], &[])?;
+    run_cmd(
+        root,
+        &cargo_bin,
+        [
+            "fmt",
+            "--manifest-path",
+            PANIC_FREE_MANIFEST,
+            "--",
+            "--check",
+        ],
+        &[],
+    )
 }
 
 fn run_clippy(root: &Path) -> Result<(), String> {
@@ -183,11 +213,28 @@ fn run_clippy(root: &Path) -> Result<(), String> {
             "-p",
             "rflasher-chip-types",
             "-p",
+            "rflasher-pci",
+            "-p",
             "rflasher-core",
             "-p",
             "rflasher-internal",
             "--no-default-features",
+            "--lib",
             "--",
+            "-D",
+            "clippy::panic",
+            "-D",
+            "clippy::unwrap_used",
+            "-D",
+            "clippy::expect_used",
+            "-D",
+            "clippy::indexing_slicing",
+            "-D",
+            "clippy::unreachable",
+            "-D",
+            "clippy::todo",
+            "-D",
+            "clippy::unimplemented",
             "-D",
             "warnings",
         ],
@@ -383,7 +430,134 @@ fn run_no_std(root: &Path) -> Result<(), String> {
     for args in checks {
         run_cmd(root, &cargo_bin, *args, &[])?;
     }
+    run_panic_free(root)?;
     run_firmware_tests(root)
+}
+
+fn find_nm_tool() -> Option<&'static str> {
+    ["llvm-nm", "nm"].into_iter().find(|tool| {
+        Command::new(tool)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+fn parse_json_string(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_cargo_executable(json_lines: &str, target_name: &str) -> Option<PathBuf> {
+    let target_marker = format!("\"name\":\"{target_name}\"");
+    for line in json_lines.lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"") || !line.contains(&target_marker) {
+            continue;
+        }
+        let (_, rest) = line.split_once("\"executable\":\"")?;
+        let path = parse_json_string(rest)?;
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+fn run_panic_free(root: &Path) -> Result<(), String> {
+    let cargo_bin = cargo();
+    let args = [
+        "build",
+        "--manifest-path",
+        PANIC_FREE_MANIFEST,
+        "--target",
+        "x86_64-unknown-none",
+        "--release",
+        "--message-format=json-render-diagnostics",
+    ];
+    eprintln!("==> {} {}", cargo_bin, args.join(" "));
+    let build = Command::new(&cargo_bin)
+        .current_dir(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("failed to run `{cargo_bin}`: {e}"))?;
+    if !build.status.success() {
+        return Err(format!(
+            "command failed ({}): {} {}",
+            build.status,
+            cargo_bin,
+            args.join(" ")
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&build.stdout);
+    let elf = extract_cargo_executable(&stdout, "rflasher-panic-free").ok_or_else(|| {
+        "could not determine linked rflasher-panic-free ELF path from cargo output".to_string()
+    })?;
+    let Some(nm) = find_nm_tool() else {
+        return Err("neither `llvm-nm` nor `nm` found in PATH for panic-symbol audit".to_string());
+    };
+    eprintln!("==> {nm} -C {}", elf.display());
+    let output = Command::new(nm)
+        .args(["-C"])
+        .arg(&elf)
+        .output()
+        .map_err(|e| format!("failed to run `{nm}`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("`{nm}` failed on {}", elf.display()));
+    }
+    let symbols = String::from_utf8_lossy(&output.stdout);
+    let hits: Vec<&str> = symbols
+        .lines()
+        .filter(|line| {
+            // `nm` outputs either `ADDR TYPE NAME...` (3+ fields) or `U NAME...` (2+ fields).
+            let mut parts = line.split_whitespace();
+            let symbol = match (parts.next(), parts.next()) {
+                (Some("U" | "u"), Some(first)) => {
+                    let mut name = String::from(first);
+                    for rest in parts {
+                        name.push(' ');
+                        name.push_str(rest);
+                    }
+                    name
+                }
+                (Some(_), Some(_)) => parts.collect::<Vec<_>>().join(" "),
+                _ => return false,
+            };
+            // Exclude the crate name itself (`rflasher_panic_free::...`) from matching.
+            let stripped = symbol.replace("rflasher_panic_free", "");
+            PANIC_SYMBOL_MARKERS
+                .iter()
+                .any(|marker| stripped.contains(marker))
+        })
+        .collect();
+    if !hits.is_empty() {
+        return Err(format!(
+            "panic symbols linked into {}:\n{}",
+            elf.display(),
+            hits.join("\n")
+        ));
+    }
+    Ok(())
 }
 
 fn run_wasm(root: &Path) -> Result<(), String> {

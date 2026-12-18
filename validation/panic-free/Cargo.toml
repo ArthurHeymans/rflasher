@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "rflasher-panic-free"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pci_types = "0.10"
+rflasher-chip-types = { path = "../../crates/rflasher-chip-types", default-features = false }
+rflasher-core = { path = "../../crates/rflasher-core", default-features = false }
+rflasher-internal = { path = "../../crates/rflasher-internal", default-features = false }
+rflasher-pci = { path = "../../crates/rflasher-pci", default-features = false }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"
+overflow-checks = false
+strip = false

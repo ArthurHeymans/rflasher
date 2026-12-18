@@ -171,9 +171,14 @@ async fn read_wp_bits_with_snapshot<M: SpiMaster + ?Sized>(
 
     // Read BP bits
     bits.bp_count = bit_map.bp_count();
-    for i in 0..bits.bp_count {
-        if let Some(val) = regs.read_bit(master, &bit_map.bp[i]).await? {
-            bits.bp[i] = val;
+    for (dst, info) in bits
+        .bp
+        .iter_mut()
+        .zip(bit_map.bp.iter())
+        .take(bits.bp_count)
+    {
+        if let Some(val) = regs.read_bit(master, info).await? {
+            *dst = val;
         }
     }
 
@@ -257,8 +262,8 @@ fn build_register_values(bits: &WpBits, bit_map: &WpRegBitMap) -> (u8, u8, u8) {
     }
 
     // Set BP bits
-    for i in 0..bits.bp_count {
-        set_bit(&mut sr1, &mut sr2, &mut sr3, &bit_map.bp[i], bits.bp[i]);
+    for (info, &val) in bit_map.bp.iter().zip(bits.bp.iter()).take(bits.bp_count) {
+        set_bit(&mut sr1, &mut sr2, &mut sr3, info, val);
     }
 
     (sr1, sr2, sr3)
@@ -312,7 +317,7 @@ fn build_register_masks(bit_map: &WpRegBitMap, bits: &WpBits) -> (u8, u8, u8) {
     if bits.tb.is_some() {
         add_mask(&mut mask1, &mut mask2, &mut mask3, &bit_map.tb);
     }
-    for info in &bit_map.bp[..bits.bp_count] {
+    for info in bit_map.bp.iter().take(bits.bp_count) {
         add_mask(&mut mask1, &mut mask2, &mut mask3, info);
     }
 
@@ -607,8 +612,8 @@ pub async fn disable_wp<M: SpiMaster + ?Sized>(
 
     // Set all BP bits to 0
     bits.bp_count = bit_map.bp_count();
-    for i in 0..bits.bp_count {
-        bits.bp[i] = 0;
+    for bit in bits.bp.iter_mut().take(bits.bp_count) {
+        *bit = 0;
     }
 
     // Set SRP/SRL to disabled

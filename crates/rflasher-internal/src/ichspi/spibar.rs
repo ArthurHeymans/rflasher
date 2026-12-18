@@ -51,13 +51,17 @@ pub(crate) struct IntelConfigFunction {
 pub(crate) fn intel_config_function(
     chipset: &DetectedChipset,
 ) -> Result<IntelConfigFunction, InternalError> {
+    let address = rflasher_pci::try_pci_address(
+        chipset.domain,
+        chipset.bus,
+        chipset.device,
+        chipset.function,
+    )
+    .ok_or(InternalError::ChipsetEnable(
+        "Invalid PCI device/function for Intel chipset",
+    ))?;
     let actual = IntelConfigFunction {
-        address: PciAddress::new(
-            chipset.domain,
-            chipset.bus,
-            chipset.device,
-            chipset.function,
-        ),
+        address,
         hidden: false,
     };
     let id = chipset.enable.device_id;
@@ -145,24 +149,30 @@ pub fn get_spibar_address_with_host<H: PciConfigAccess<Error = InternalError>>(
 
         Ok(addr as u64)
     } else if uses_silvermont_sbase(chipset) {
-        let lpc_bdf = PciAddress::new(
+        let lpc_bdf = rflasher_pci::try_pci_address(
             chipset.domain,
             chipset.bus,
             chipset.device,
             chipset.function,
-        );
+        )
+        .ok_or(InternalError::ChipsetEnable(
+            "Invalid PCI device/function for Intel chipset",
+        ))?;
         let sbase = host.read32(lpc_bdf, 0x54)? & 0xffff_fe00;
         if sbase == 0 || sbase == 0xffff_fe00 {
             return Err(InternalError::ChipsetEnable("SBASE is invalid"));
         }
         Ok(u64::from(sbase))
     } else if generation.is_ich9_compatible() || generation == IchChipset::Ich7 {
-        let lpc_bdf = PciAddress::new(
+        let lpc_bdf = rflasher_pci::try_pci_address(
             chipset.domain,
             chipset.bus,
             chipset.device,
             chipset.function,
-        );
+        )
+        .ok_or(InternalError::ChipsetEnable(
+            "Invalid PCI device/function for Intel chipset",
+        ))?;
         let rcba = host.read32(lpc_bdf, PCI_REG_RCBA as u16)?;
         if rcba & 1 == 0 {
             return Err(InternalError::ChipsetEnable("RCBA not enabled"));

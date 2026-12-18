@@ -114,7 +114,7 @@ pub(crate) struct BankedJedecId {
 
 impl BankedJedecId {
     pub fn device_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.get(..self.len).unwrap_or(&[])
     }
     #[cfg(feature = "std")]
     pub fn device_id(&self) -> u16 {
@@ -495,44 +495,38 @@ pub async fn aai_word_program<M: SpiMaster + ?Sized>(
         .ok_or(Error::AddressOutOfBounds)?;
     Addr24::try_new(last_addr)?;
 
-    let mut pos = 0usize;
+    let mut rest = data;
     let mut current_addr = addr;
 
     // Handle leading odd byte: single byte-program (WREN + PP + addr + 1 byte)
-    if !current_addr.is_multiple_of(2) {
+    if !current_addr.is_multiple_of(2)
+        && let Some((head, tail)) = rest.split_at_checked(1)
+    {
         write_enable(master).await?;
-        let mut cmd = SpiCommand::write_3b(
-            opcodes::PP,
-            Addr24::try_new(current_addr)?,
-            &data[pos..pos + 1],
-        );
+        let mut cmd = SpiCommand::write_3b(opcodes::PP, Addr24::try_new(current_addr)?, head);
         master.execute(&mut cmd).await?;
         wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
-        pos += 1;
+        rest = tail;
         current_addr += 1;
     }
 
     // AAI streaming: requires at least 2 bytes remaining
-    if pos + 1 < data.len() {
+    let (word_chunks, trailing) = rest.as_chunks::<2>();
+    if let Some((first_word, rest_words)) = word_chunks.split_first() {
         let result: Result<()> = async {
             // First AAI command: WREN then AAI_WP + 3-byte address + 2 data bytes
             write_enable(master).await?;
-            let mut cmd = SpiCommand::write_3b(
-                opcodes::AAI_WP,
-                Addr24::try_new(current_addr)?,
-                &data[pos..pos + 2],
-            );
+            let mut cmd =
+                SpiCommand::write_3b(opcodes::AAI_WP, Addr24::try_new(current_addr)?, first_word);
             master.execute(&mut cmd).await?;
             wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
-            pos += 2;
             current_addr += 2;
 
             // Continuation: AAI_WP + 2 bytes only — no address, no WREN
-            while pos + 1 < data.len() {
-                let mut cmd = SpiCommand::write_reg(opcodes::AAI_WP, &data[pos..pos + 2]);
+            for word in rest_words {
+                let mut cmd = SpiCommand::write_reg(opcodes::AAI_WP, word);
                 master.execute(&mut cmd).await?;
                 wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
-                pos += 2;
                 current_addr += 2;
             }
             Ok(())
@@ -550,13 +544,9 @@ pub async fn aai_word_program<M: SpiMaster + ?Sized>(
     }
 
     // Handle trailing odd byte (when original data length was odd)
-    if pos < data.len() {
+    if !trailing.is_empty() {
         write_enable(master).await?;
-        let mut cmd = SpiCommand::write_3b(
-            opcodes::PP,
-            Addr24::try_new(current_addr)?,
-            &data[pos..pos + 1],
-        );
+        let mut cmd = SpiCommand::write_3b(opcodes::PP, Addr24::try_new(current_addr)?, trailing);
         master.execute(&mut cmd).await?;
         wait_ready(master, PAGE_PROGRAM_POLL_US, PAGE_PROGRAM_TIMEOUT_US).await?;
     }
@@ -755,14 +745,20 @@ pub async fn read_sfdp<M: SpiMaster + ?Sized>(
     if max_read == 0 {
         return Err(Error::ProgrammerError);
     }
-    let mut offset = 0;
+    let mut offset = 0usize;
+    let mut rest = buf;
 
-    while offset < buf.len() {
-        let chunk_len = core::cmp::min(max_read, buf.len() - offset);
-        let chunk = &mut buf[offset..offset + chunk_len];
+    while !rest.is_empty() {
+        let chunk_len = core::cmp::min(max_read, rest.len());
+        let Some((chunk, tail)) = rest.split_at_mut_checked(chunk_len) else {
+            return Err(Error::ProgrammerError);
+        };
+        let chunk_addr = addr
+            .checked_add(u32::try_from(offset).map_err(|_| Error::AddressOutOfBounds)?)
+            .ok_or(Error::AddressOutOfBounds)?;
         let mut cmd = SpiCommand {
             opcode: opcodes::RDSFDP,
-            address: SpiAddress::ThreeByte(Addr24::try_new(addr + offset as u32)?),
+            address: SpiAddress::ThreeByte(Addr24::try_new(chunk_addr)?),
             io_mode: crate::spi::IoMode::Single,
             dummy_cycles: 8, // SFDP requires 8 dummy cycles
             write_data: &[],
@@ -770,6 +766,7 @@ pub async fn read_sfdp<M: SpiMaster + ?Sized>(
         };
         master.execute(&mut cmd).await?;
         offset += chunk_len;
+        rest = tail;
     }
 
     Ok(())
@@ -808,13 +805,20 @@ async fn read_multi_io<M: SpiMaster + ?Sized>(
     if max_len == 0 {
         return Err(Error::ProgrammerError);
     }
-    let mut offset = 0;
+    let mut offset = 0usize;
+    let mut rest = buf;
 
-    while offset < buf.len() {
-        let current_addr = addr + offset as u32;
-        let chunk_len =
-            addressing.max_chunk_len(current_addr, core::cmp::min(max_len, buf.len() - offset));
-        let chunk = &mut buf[offset..offset + chunk_len];
+    while !rest.is_empty() {
+        let current_addr = addr
+            .checked_add(u32::try_from(offset).map_err(|_| Error::AddressOutOfBounds)?)
+            .ok_or(Error::AddressOutOfBounds)?;
+        let chunk_len = addressing.max_chunk_len(current_addr, core::cmp::min(max_len, rest.len()));
+        if chunk_len == 0 {
+            return Err(Error::ProgrammerError);
+        }
+        let Some((chunk, tail)) = rest.split_at_mut_checked(chunk_len) else {
+            return Err(Error::ProgrammerError);
+        };
 
         let address = select_command_address(master, addressing, current_addr).await?;
 
@@ -828,6 +832,7 @@ async fn read_multi_io<M: SpiMaster + ?Sized>(
         };
         master.execute(&mut cmd).await?;
         offset += chunk_len;
+        rest = tail;
     }
 
     Ok(())

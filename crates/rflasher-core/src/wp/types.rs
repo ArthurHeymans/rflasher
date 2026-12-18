@@ -77,7 +77,7 @@ impl WpBits {
     /// BP0 is the LSB, higher BP bits are in higher positions
     pub fn bp_value(&self) -> u8 {
         let mut val = 0u8;
-        for (i, &bit) in self.bp[..self.bp_count].iter().enumerate() {
+        for (i, &bit) in self.bp.iter().take(self.bp_count).enumerate() {
             if bit != 0 {
                 val |= 1 << i;
             }
@@ -88,8 +88,8 @@ impl WpBits {
     /// Set BP bits from a single integer value
     pub fn set_bp_value(&mut self, val: u8, count: usize) {
         self.bp_count = count.min(MAX_BP_BITS);
-        for i in 0..MAX_BP_BITS {
-            self.bp[i] = if i < self.bp_count { (val >> i) & 1 } else { 0 };
+        for (i, slot) in self.bp.iter_mut().enumerate() {
+            *slot = if i < self.bp_count { (val >> i) & 1 } else { 0 };
         }
     }
 

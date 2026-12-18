@@ -201,9 +201,10 @@ impl Sb600SpiSpeed {
             *normalized.get_mut(len)? = byte.to_ascii_lowercase();
             len += 1;
         }
+        let normalized_slice = normalized.get(..len)?;
         Self::ALL
             .into_iter()
-            .find(|speed| speed.option_value().as_bytes() == &normalized[..len])
+            .find(|speed| speed.option_value().as_bytes() == normalized_slice)
     }
 }
 
@@ -767,8 +768,9 @@ impl<H: HostAccess> Sb600SpiController<H> {
     }
 
     fn erase_op_size(&self, opcode: u8) -> Option<u32> {
-        self.erase_ops[..self.erase_ops_len]
+        self.erase_ops
             .iter()
+            .take(self.erase_ops_len)
             .find(|&&(op, _)| op == opcode)
             .map(|&(_, size)| size)
     }
@@ -797,7 +799,10 @@ impl<H: HostAccess> Sb600SpiController<H> {
             self.check_rom_protect(access, addr, len, fallback_size)
                 .map_err(|_| denied())
         };
-        let addr24 = |bytes: &[u8]| u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
+        let addr24 = |bytes: &[u8]| match bytes {
+            [a, b, c, ..] => Ok(u32::from_be_bytes([0, *a, *b, *c])),
+            _ => Err(denied()),
+        };
 
         match opcode {
             // Identification, SFDP, status, write-enable and protection-register commands.
@@ -821,13 +826,13 @@ impl<H: HostAccess> Sb600SpiController<H> {
             | 0x2B // Macronix RDSCUR
             => Ok(()),
             opcodes::READ if data.len() == 3 => {
-                check(FlashAccess::Read, addr24(data), read_len as u32)
+                check(FlashAccess::Read, addr24(data)?, read_len as u32)
             }
             opcodes::FAST_READ if data.len() == 4 => {
-                check(FlashAccess::Read, addr24(data), read_len as u32)
+                check(FlashAccess::Read, addr24(data)?, read_len as u32)
             }
             opcodes::PP if data.len() >= 4 => {
-                check(FlashAccess::Modify, addr24(data), (data.len() - 3) as u32)
+                check(FlashAccess::Modify, addr24(data)?, (data.len() - 3) as u32)
             }
             opcodes::CE_60 | opcodes::CE_C7 | 0x62 => {
                 if self.has_write_protect() {
@@ -841,7 +846,7 @@ impl<H: HostAccess> Sb600SpiController<H> {
                     && data.len() == 3
                     && size > 0
                 {
-                    let addr = addr24(data);
+                    let addr = addr24(data)?;
                     let start = if size.is_power_of_two() {
                         addr & !(size - 1)
                     } else {
@@ -919,9 +924,15 @@ impl<H: HostAccess> Sb600SpiController<H> {
             return Err(CoreError::OpcodeNotSupported);
         }
         let mut writearr = [0u8; SB600_MAX_TX + 1];
-        let header_len = cmd.encode_header(&mut writearr);
-        writearr[header_len..write_len].copy_from_slice(cmd.write_data);
-        self.send_command(&writearr[..write_len], cmd.read_buf)
+        let header_len = cmd.encode_header(&mut writearr).ok_or(CoreError::IoError)?;
+        let payload_dst = writearr
+            .get_mut(header_len..write_len)
+            .ok_or(CoreError::IoError)?;
+        for (dst, &src) in payload_dst.iter_mut().zip(cmd.write_data) {
+            *dst = src;
+        }
+        let frame = writearr.get(..write_len).ok_or(CoreError::IoError)?;
+        self.send_command(frame, cmd.read_buf)
             .map_err(InternalError::to_core_error)
     }
 }
@@ -1011,13 +1022,15 @@ impl<H: HostAccess> Controller for Sb600SpiController<H> {
             if size == 0 {
                 continue;
             }
-            if let Some(existing) = self.erase_ops[..self.erase_ops_len]
+            if let Some(existing) = self
+                .erase_ops
                 .iter_mut()
+                .take(self.erase_ops_len)
                 .find(|(op, _)| *op == block.opcode)
             {
                 existing.1 = existing.1.max(size);
-            } else if self.erase_ops_len < self.erase_ops.len() {
-                self.erase_ops[self.erase_ops_len] = (block.opcode, size);
+            } else if let Some(slot) = self.erase_ops.get_mut(self.erase_ops_len) {
+                *slot = (block.opcode, size);
                 self.erase_ops_len += 1;
             }
         }
