@@ -566,13 +566,13 @@ impl Dediprog {
     /// Set the LED state
     async fn set_leds(&mut self, led: Led) -> Result<()> {
         if self.device.protocol >= Protocol::V2 {
-            // New protocol: value contains LED state
+            // New protocol: value contains the LED state and the I/O lines
             let leds = ((led as u8) ^ 7) as u16;
             self.device
-                .control_write(Command::SetIoLed, leds << 8, 0, &[])
+                .control_write(Command::SetIoLed, (leds << 8) | IO_LINES, 0, &[])
                 .await?;
         } else {
-            // Old protocol: index contains LED state
+            // Old protocol: value contains the I/O lines, index the LED state
             let leds = if self.device.firmware_version < firmware_version(5, 0, 0) {
                 // Very old firmware has different LED mapping
                 let l = led as u8;
@@ -582,7 +582,7 @@ impl Dediprog {
             };
             let target_leds = leds ^ 7;
             self.device
-                .control_write(Command::SetIoLed, 0x9, target_leds as u16, &[])
+                .control_write(Command::SetIoLed, IO_LINES, target_leds as u16, &[])
                 .await?;
         }
         Ok(())
