@@ -240,8 +240,10 @@ impl Dediprog {
     /// Natively, find devices with [`crate::UsbProgrammer::candidates`]; in
     /// the browser, use `request_device`.
     pub async fn open(device_info: nusb::DeviceInfo, config: DediprogConfig) -> Result<Self> {
+        let device = Identified::connect(device_info).await?;
+        device.check_firmware_version()?;
         let mut dediprog = Self {
-            device: Identified::connect(device_info).await?,
+            device,
             io_mode: DpIoMode::Single,
         };
 
@@ -360,10 +362,14 @@ impl Dediprog {
 impl Identified {
     /// Read the model and firmware version, and derive the protocol from them.
     async fn identify(&mut self) -> Result<()> {
-        // Try to read device string (may need set_voltage first for old devices)
-        if self.read_device_string().await.is_err() {
-            // Try set_voltage for old firmware and retry
-            self.set_voltage_old().await?;
+        if let Err(e) = self.read_device_string().await {
+            // Firmware older than 6.0.0 may need the legacy voltage command
+            // first. Newer firmware does not support it, so if it fails, the
+            // first error is the one that matters.
+            if let Err(legacy) = self.set_voltage_old().await {
+                log::debug!("Legacy voltage command failed: {legacy}");
+                return Err(e);
+            }
             self.read_device_string().await?;
         }
 
@@ -434,7 +440,11 @@ impl Identified {
             }
         }
 
-        // Verify firmware version is in expected range
+        Ok(())
+    }
+
+    /// Verify that the firmware version is in the expected range
+    fn check_firmware_version(&self) -> Result<()> {
         let major = (self.firmware_version >> 16) & 0xFF;
         match self.device_type {
             DeviceType::SF600PG2 if major > 1 => {
