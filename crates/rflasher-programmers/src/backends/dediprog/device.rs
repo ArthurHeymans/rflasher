@@ -158,13 +158,13 @@ pub fn parse_options(options: &[(&str, &str)]) -> Result<DediprogConfig> {
     Ok(config)
 }
 
-/// Dediprog USB programmer
+/// A claimed Dediprog whose model and firmware are known.
 ///
-/// Supports SF100, SF200, SF600, SF600PG2, and SF700 programmers.
-pub struct Dediprog {
-    /// USB interface handle (used for control transfers in native mode;
-    /// kept alive to maintain device claim in WASM mode)
-    #[allow(dead_code)] // In WASM, only accessed via iface() helper
+/// Setting up the target, including its supply, is left to [`Dediprog`]. The
+/// `id=` search uses only this type, so it never powers the target of a
+/// programmer the user did not select.
+struct Identified {
+    /// USB interface handle; keeps the device claimed
     interface: nusb::Interface,
     /// Bulk IN endpoint
     in_endpoint: u8,
@@ -178,11 +178,18 @@ pub struct Dediprog {
     device_string: String,
     /// Protocol version
     protocol: Protocol,
+}
+
+/// Dediprog USB programmer
+///
+/// Supports SF100, SF200, SF600, SF600PG2, and SF700 programmers.
+pub struct Dediprog {
+    device: Identified,
     /// Current I/O mode
     io_mode: DpIoMode,
 }
 
-impl Dediprog {
+impl Identified {
     #[inline]
     fn iface(&self) -> &nusb::Interface {
         &self.interface
@@ -193,12 +200,9 @@ impl Dediprog {
 const USB_SELECTORS: &[nusb::DeviceSelector] =
     &[nusb::DeviceSelector::all().with_vid_pid(DEDIPROG_USB_VENDOR, DEDIPROG_USB_PRODUCT)];
 
-impl Dediprog {
-    /// Open a Dediprog device
-    ///
-    /// Natively, find devices with [`crate::UsbProgrammer::candidates`]; in
-    /// the browser, use `request_device`.
-    pub async fn open(device_info: nusb::DeviceInfo, config: DediprogConfig) -> Result<Self> {
+impl Identified {
+    /// Claim a Dediprog and identify it.
+    async fn connect(device_info: nusb::DeviceInfo) -> Result<Self> {
         log::debug!(
             "Opening Dediprog device VID={:04X} PID={:04X}",
             device_info.vendor_id(),
@@ -215,7 +219,7 @@ impl Dediprog {
             .await
             .map_err(|e| DediprogError::ClaimFailed(e.to_string()))?;
 
-        let mut dediprog = Self {
+        let mut device = Self {
             interface,
             in_endpoint: BULK_IN_EP,
             out_endpoint: BULK_OUT_EP_SF100, // Updated from the device type
@@ -223,10 +227,25 @@ impl Dediprog {
             firmware_version: 0,
             device_string: String::new(),
             protocol: Protocol::Unknown,
+        };
+
+        device.identify().await?;
+        Ok(device)
+    }
+}
+
+impl Dediprog {
+    /// Open a Dediprog device
+    ///
+    /// Natively, find devices with [`crate::UsbProgrammer::candidates`]; in
+    /// the browser, use `request_device`.
+    pub async fn open(device_info: nusb::DeviceInfo, config: DediprogConfig) -> Result<Self> {
+        let mut dediprog = Self {
+            device: Identified::connect(device_info).await?,
             io_mode: DpIoMode::Single,
         };
 
-        dediprog.init_device(&config).await?;
+        dediprog.configure(&config).await?;
         Ok(dediprog)
     }
 }
@@ -238,7 +257,7 @@ impl crate::UsbProgrammer for Dediprog {
     type Error = DediprogError;
 
     /// Applies the `device=N` and `id=SFxxxxxx` selectors. Matching by ID
-    /// opens each device to read it.
+    /// claims each device to read it, but leaves its target unpowered.
     async fn candidates(config: &DediprogConfig) -> Result<Vec<nusb::DeviceInfo>> {
         let devices = crate::usb::list_devices(USB_SELECTORS)
             .await
@@ -258,10 +277,18 @@ impl crate::UsbProgrammer for Dediprog {
                 device_info.bus_id(),
                 device_info.device_address()
             );
-            let Ok(mut dediprog) = Self::open(device_info.clone(), config.clone()).await else {
-                continue;
+            let mut device = match Identified::connect(device_info.clone()).await {
+                Ok(device) => device,
+                Err(e) => {
+                    log::warn!(
+                        "Skipping Dediprog at USB bus {} address {}: {e}",
+                        device_info.bus_id(),
+                        device_info.device_address()
+                    );
+                    continue;
+                }
             };
-            if let Ok(id) = dediprog.read_device_id().await {
+            if let Ok(id) = device.read_device_id().await {
                 let id_str = format!("SF{:06}", id);
                 if id_str.contains(target_id.as_str()) || target_id.contains(&id_str) {
                     log::debug!("Found Dediprog with ID {}", id_str);
@@ -330,14 +357,9 @@ impl Dediprog {
 // Shared methods (async on every target)
 // ---------------------------------------------------------------------------
 
-// When all features are enabled simultaneously (e.g. --all-features in CI),
-// the mutually-exclusive open() methods are both excluded, making these shared
-// helpers appear unused. Allow dead_code for that configuration.
-#[cfg_attr(any(), allow(dead_code))]
-impl Dediprog {
-    /// Initialize device after USB connection is established.
-    /// Shared between native and WASM paths.
-    async fn init_device(&mut self, config: &DediprogConfig) -> Result<()> {
+impl Identified {
+    /// Read the model and firmware version, and derive the protocol from them.
+    async fn identify(&mut self) -> Result<()> {
         // Try to read device string (may need set_voltage first for old devices)
         if self.read_device_string().await.is_err() {
             // Try set_voltage for old firmware and retry
@@ -367,26 +389,6 @@ impl Dediprog {
             self.firmware_version & 0xFF,
             self.protocol
         );
-
-        // Initialize the device
-        self.set_leds(Led::All).await?;
-
-        // Set target, speed, and voltage
-        self.set_target(config.target).await?;
-        self.set_spi_speed(config.spi_speed_index).await?;
-        self.set_voltage(config.voltage_mv).await?;
-
-        // Leave standalone mode if SF600
-        if self.device_type == DeviceType::SF600 {
-            self.leave_standalone_mode().await?;
-        }
-
-        if config.io_mode != DpIoMode::Single {
-            // Control transfers are single I/O, and so are the bulk reads.
-            log::warn!("Dediprog multi-I/O reads are not implemented; using single I/O");
-        }
-
-        self.set_leds(Led::None).await?;
 
         Ok(())
     }
@@ -499,7 +501,9 @@ impl Dediprog {
         ))
     }
 
-    /// Set voltage for old firmware (< 6.0.0)
+    /// Legacy SF100 initialization (firmware < 6.0.0)
+    ///
+    /// This presumably sets the voltage of the programmer itself, not of the target.
     async fn set_voltage_old(&mut self) -> Result<()> {
         let mut buf = [0u8; 1];
         let ret = self
@@ -512,17 +516,46 @@ impl Dediprog {
         }
         Ok(())
     }
+}
+
+impl Dediprog {
+    /// Set up the target side of an identified device.
+    /// Shared between native and WASM paths.
+    async fn configure(&mut self, config: &DediprogConfig) -> Result<()> {
+        // Initialize the device
+        self.set_leds(Led::All).await?;
+
+        // Set target, speed, and voltage
+        self.set_target(config.target).await?;
+        self.set_spi_speed(config.spi_speed_index).await?;
+        self.set_voltage(config.voltage_mv).await?;
+
+        // Leave standalone mode if SF600
+        if self.device.device_type == DeviceType::SF600 {
+            self.leave_standalone_mode().await?;
+        }
+
+        if config.io_mode != DpIoMode::Single {
+            // Control transfers are single I/O, and so are the bulk reads.
+            log::warn!("Dediprog multi-I/O reads are not implemented; using single I/O");
+        }
+
+        self.set_leds(Led::None).await?;
+
+        Ok(())
+    }
 
     /// Set the LED state
     async fn set_leds(&mut self, led: Led) -> Result<()> {
-        if self.protocol >= Protocol::V2 {
+        if self.device.protocol >= Protocol::V2 {
             // New protocol: value contains LED state
             let leds = ((led as u8) ^ 7) as u16;
-            self.control_write(Command::SetIoLed, leds << 8, 0, &[])
+            self.device
+                .control_write(Command::SetIoLed, leds << 8, 0, &[])
                 .await?;
         } else {
             // Old protocol: index contains LED state
-            let leds = if self.firmware_version < firmware_version(5, 0, 0) {
+            let leds = if self.device.firmware_version < firmware_version(5, 0, 0) {
                 // Very old firmware has different LED mapping
                 let l = led as u8;
                 ((l & 4) >> 2) | ((l & 1) << 2)
@@ -530,7 +563,8 @@ impl Dediprog {
                 led as u8
             };
             let target_leds = leds ^ 7;
-            self.control_write(Command::SetIoLed, 0x9, target_leds as u16, &[])
+            self.device
+                .control_write(Command::SetIoLed, 0x9, target_leds as u16, &[])
                 .await?;
         }
         Ok(())
@@ -538,15 +572,16 @@ impl Dediprog {
 
     /// Set the target flash
     async fn set_target(&mut self, target: Target) -> Result<()> {
-        self.control_write(Command::SetTarget, target as u16, 0, &[])
+        self.device
+            .control_write(Command::SetTarget, target as u16, 0, &[])
             .await?;
         Ok(())
     }
 
     /// Set the SPI clock speed
     async fn set_spi_speed(&mut self, speed_index: usize) -> Result<()> {
-        if self.device_type < DeviceType::SF600PG2
-            && self.firmware_version < firmware_version(5, 0, 0)
+        if self.device.device_type < DeviceType::SF600PG2
+            && self.device.firmware_version < firmware_version(5, 0, 0)
         {
             log::warn!("Skipping SPI speed setting for old firmware");
             return Ok(());
@@ -557,7 +592,8 @@ impl Dediprog {
         })?;
 
         log::debug!("Setting SPI speed to {}", speed.name);
-        self.control_write(Command::SetSpiClk, speed.value as u16, 0, &[])
+        self.device
+            .control_write(Command::SetSpiClk, speed.value as u16, 0, &[])
             .await?;
         Ok(())
     }
@@ -578,7 +614,8 @@ impl Dediprog {
             delay(Duration::from_millis(200)).await;
         }
 
-        self.control_write(Command::SetVcc, selector, 0, &[])
+        self.device
+            .control_write(Command::SetVcc, selector, 0, &[])
             .await?;
 
         if selector != 0 {
@@ -591,19 +628,20 @@ impl Dediprog {
 
     /// Leave standalone mode (SF600 only)
     async fn leave_standalone_mode(&mut self) -> Result<()> {
-        if self.device_type != DeviceType::SF600 {
+        if self.device.device_type != DeviceType::SF600 {
             return Ok(());
         }
 
         log::debug!("Leaving standalone mode");
-        self.control_write(Command::SetStandalone, StandaloneMode::Leave as u16, 0, &[])
+        self.device
+            .control_write(Command::SetStandalone, StandaloneMode::Leave as u16, 0, &[])
             .await?;
         Ok(())
     }
 
     /// Set the I/O mode for multi-I/O operations
     async fn set_io_mode(&mut self, mode: DpIoMode) -> Result<()> {
-        if !self.device_type.is_sf600_class() {
+        if !self.device.device_type.is_sf600_class() {
             return Ok(());
         }
 
@@ -612,12 +650,15 @@ impl Dediprog {
         }
 
         log::trace!("Setting I/O mode to {:?}", mode);
-        self.control_write(Command::IoMode, mode as u16, 0, &[])
+        self.device
+            .control_write(Command::IoMode, mode as u16, 0, &[])
             .await?;
         self.io_mode = mode;
         Ok(())
     }
+}
 
+impl Identified {
     /// USB control read
     async fn control_read(
         &mut self,
@@ -737,13 +778,16 @@ impl Dediprog {
         buf[..len].copy_from_slice(&data[..len]);
         Ok(len)
     }
+}
 
+impl Dediprog {
     /// Bulk write
     #[allow(dead_code)]
     async fn bulk_write(&mut self, data: &[u8]) -> Result<()> {
         let mut out_ep: Endpoint<Bulk, Out> = self
+            .device
             .iface()
-            .endpoint(self.out_endpoint)
+            .endpoint(self.device.out_endpoint)
             .map_err(|e| DediprogError::TransferFailed(e.to_string()))?;
 
         let mut out_buf = Buffer::new(data.len());
@@ -774,7 +818,7 @@ impl Dediprog {
     /// One control SPI transaction, without replaying commands or responses.
     async fn spi_transceive_once(&self, write_data: &[u8], read_len: usize) -> Result<Vec<u8>> {
         // Build command
-        let (value, index) = if self.protocol >= Protocol::V2 {
+        let (value, index) = if self.device.protocol >= Protocol::V2 {
             // New protocol: value indicates if we need a read
             (if read_len > 0 { 0x1 } else { 0x0 }, 0)
         } else {
@@ -783,7 +827,8 @@ impl Dediprog {
         };
 
         // Send command
-        self.control_write(Command::Transceive, value, index, write_data)
+        self.device
+            .control_write(Command::Transceive, value, index, write_data)
             .await?;
 
         if read_len == 0 {
@@ -804,6 +849,7 @@ impl Dediprog {
             let recipient = nusb::transfer::Recipient::Device;
 
             let data = self
+                .device
                 .iface()
                 .control_in(
                     nusb::transfer::ControlIn {
@@ -834,22 +880,22 @@ impl Dediprog {
 
     /// Get the device type
     pub fn device_type(&self) -> DeviceType {
-        self.device_type
+        self.device.device_type
     }
 
     /// Get the device string
     pub fn device_string(&self) -> &str {
-        &self.device_string
+        &self.device.device_string
     }
 
     /// Get the firmware version (encoded)
     pub fn firmware_version(&self) -> u32 {
-        self.firmware_version
+        self.device.firmware_version
     }
 
     /// Get the protocol version
     pub fn protocol(&self) -> Protocol {
-        self.protocol
+        self.device.protocol
     }
 
     // =========================================================================
@@ -937,7 +983,7 @@ impl Dediprog {
         let mut value: u16 = 0;
         let mut idx: u16 = 0;
         let cmd_len = Self::prepare_rw_cmd(
-            self.protocol,
+            self.device.protocol,
             &mut cmd_buf,
             &mut value,
             &mut idx,
@@ -946,14 +992,16 @@ impl Dediprog {
             count,
         )?;
 
-        self.control_write_raw(Command::Read as u8, value, idx, &cmd_buf[..cmd_len])
+        self.device
+            .control_write_raw(Command::Read as u8, value, idx, &cmd_buf[..cmd_len])
             .await?;
 
         // Submit a single large bulk IN transfer for the entire read.
-        let mut in_ep: Endpoint<Bulk, In> = self
-            .iface()
-            .endpoint(self.in_endpoint)
-            .map_err(|e| DediprogError::TransferFailed(e.to_string()))?;
+        let mut in_ep: Endpoint<Bulk, In> =
+            self.device
+                .iface()
+                .endpoint(self.device.in_endpoint)
+                .map_err(|e| DediprogError::TransferFailed(e.to_string()))?;
 
         let xfer_buf = in_ep.allocate(len);
         in_ep.submit(xfer_buf);
@@ -1004,7 +1052,7 @@ impl Dediprog {
         let mut value: u16 = 0;
         let mut idx: u16 = 0;
         let cmd_len = Self::prepare_rw_cmd(
-            self.protocol,
+            self.device.protocol,
             &mut cmd_buf,
             &mut value,
             &mut idx,
@@ -1013,12 +1061,14 @@ impl Dediprog {
             count,
         )?;
 
-        self.control_write_raw(Command::Write as u8, value, idx, &cmd_buf[..cmd_len])
+        self.device
+            .control_write_raw(Command::Write as u8, value, idx, &cmd_buf[..cmd_len])
             .await?;
 
         let mut out_ep: Endpoint<Bulk, Out> = self
+            .device
             .iface()
-            .endpoint(self.out_endpoint)
+            .endpoint(self.device.out_endpoint)
             .map_err(|e| DediprogError::TransferFailed(e.to_string()))?;
 
         for page in data.as_chunks::<PAGE_SIZE>().0 {
@@ -1217,16 +1267,17 @@ impl SpiMaster for Dediprog {
         let mut features = SpiFeatures::empty();
 
         // 4BA support depends on protocol version
-        if self.protocol >= Protocol::V2 {
+        if self.device.protocol >= Protocol::V2 {
             features |= SpiFeatures::FOUR_BYTE_ADDR;
         }
 
         // Some protocol versions have restrictions on 4BA modes
-        if self.protocol == Protocol::V1
-            && (self.device_type == DeviceType::SF100 || self.device_type.is_sf600_class())
+        if self.device.protocol == Protocol::V1
+            && (self.device.device_type == DeviceType::SF100
+                || self.device.device_type.is_sf600_class())
         {
             // V1 on SF100 or SF600 class doesn't have 4BA mode restrictions
-        } else if self.protocol < Protocol::V2 {
+        } else if self.device.protocol < Protocol::V2 {
             features |= SpiFeatures::NO_4BA_MODES;
         }
 
@@ -1277,7 +1328,7 @@ impl SpiMaster for Dediprog {
         addr: u32,
         buf: &mut [u8],
     ) -> CoreResult<()> {
-        let Some(cmd) = BulkCommand::read(self.protocol, ctx) else {
+        let Some(cmd) = BulkCommand::read(self.device.protocol, ctx) else {
             return flash::spi_read(self, ctx, addr, buf).await;
         };
         let (head, bulk) = BulkCommand::split(addr, buf.len(), BULK_CHUNK_SIZE);
@@ -1305,7 +1356,7 @@ impl SpiMaster for Dediprog {
         addr: u32,
         data: &[u8],
     ) -> CoreResult<()> {
-        let Some(cmd) = BulkCommand::write(self.protocol, ctx) else {
+        let Some(cmd) = BulkCommand::write(self.device.protocol, ctx) else {
             return flash::spi_program(self, ctx, addr, data).await;
         };
         let (head, bulk) = BulkCommand::split(addr, data.len(), BULK_PAGE_SIZE);
