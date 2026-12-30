@@ -247,7 +247,13 @@ impl Dediprog {
             io_mode: DpIoMode::Single,
         };
 
-        dediprog.configure(&config).await?;
+        let configured = dediprog.configure(&config).await;
+        // `Drop` does this on native.
+        #[cfg(target_arch = "wasm32")]
+        if configured.is_err() {
+            dediprog.power_off().await;
+        }
+        configured?;
         Ok(dediprog)
     }
 }
@@ -312,12 +318,7 @@ impl crate::UsbProgrammer for Dediprog {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Dediprog {
     fn drop(&mut self) {
-        futures_lite::future::block_on(async {
-            // Reset I/O mode
-            let _ = self.set_io_mode(DpIoMode::Single).await;
-            // Turn off voltage
-            let _ = self.set_voltage(0).await;
-        });
+        futures_lite::future::block_on(self.power_off());
     }
 }
 
@@ -350,8 +351,7 @@ impl Dediprog {
 
     /// Shutdown: turn off voltage and reset I/O mode (WASM equivalent of Drop)
     pub async fn shutdown(&mut self) {
-        let _ = self.set_io_mode(DpIoMode::Single).await;
-        let _ = self.set_voltage(0).await;
+        self.power_off().await;
     }
 }
 
@@ -553,6 +553,14 @@ impl Dediprog {
         self.set_leds(Led::None).await?;
 
         Ok(())
+    }
+
+    /// Reset the I/O mode and turn off the target voltage.
+    async fn power_off(&mut self) {
+        let _ = self.set_io_mode(DpIoMode::Single).await;
+        if let Err(e) = self.set_voltage(0).await {
+            log::warn!("Failed to turn off the target voltage, it may still be on: {e}");
+        }
     }
 
     /// Set the LED state
