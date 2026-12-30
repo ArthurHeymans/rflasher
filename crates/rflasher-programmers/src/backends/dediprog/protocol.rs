@@ -190,6 +190,12 @@ pub enum Command {
     ReadPrj = 0x66,
 }
 
+/// Idle levels of the I/O lines, sent with every LED update.
+///
+/// On an SF600Plus-G2 this value drives CS2 and IO2 high. Leaving the lines low
+/// has caused spurious high levels on MISO on newer SF100s with certain chips.
+pub const IO_LINES: u16 = 0x9;
+
 /// LED states
 #[repr(i8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
